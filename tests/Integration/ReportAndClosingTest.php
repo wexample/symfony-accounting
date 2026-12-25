@@ -3,8 +3,8 @@
 namespace Wexample\SymfonyAccounting\Tests\Integration;
 
 use DateTimeImmutable;
-use Wexample\SymfonyAccounting\Class\EntryDraft;
 use Wexample\SymfonyAccounting\Checker\FiscalYearChecker;
+use Wexample\SymfonyAccounting\Class\EntryDraft;
 use Wexample\SymfonyAccounting\Class\ReportDefinition;
 use Wexample\SymfonyAccounting\Entity\FiscalYear;
 use Wexample\SymfonyAccounting\Entity\Ledger;
