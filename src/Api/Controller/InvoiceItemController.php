@@ -187,7 +187,8 @@ class InvoiceItemController extends AbstractAccountingApiController
     ): ApiResponse {
         $item = $this->editableItem($id, $entityManager);
 
-        $item->getInvoice()->getItems()->removeElement($item);
+        // Through the document, which refreshes the total it stores.
+        $item->getInvoice()->removeItem($item);
         $entityManager->flush();
 
         return self::apiResponseSuccess();

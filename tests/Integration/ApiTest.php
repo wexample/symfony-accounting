@@ -6,7 +6,9 @@ use Symfony\Bundle\FrameworkBundle\KernelBrowser;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\Ledger;
+use Wexample\SymfonyAccounting\Service\Bank\AllocationService;
 use Wexample\SymfonyAccounting\Tests\Fixtures\App\Access\FirmGroup;
 use Wexample\SymfonyAccounting\Tests\Fixtures\App\Access\FirmGroupResolver;
 use Wexample\SymfonyApi\Helper\ApiResponseNormHelper;
@@ -97,6 +99,28 @@ class ApiTest extends AbstractAccountingTestCase
         $this->assertSame($id, $page['items'][0]['entity']['id']);
     }
 
+    /**
+     * Documents are found by words of their number, of their title or of the
+     * name of their party — which is its organization's.
+     */
+    public function testDocumentsAreSearchedByNumberTitleOrPartyName(): void
+    {
+        $this->signIn('anna');
+        $sale = $this->emitSale($this->acme, $this->createParty($this->acme, 'Atelier Dupont'));
+        $this->emitSale($this->acme, $this->createParty($this->acme, 'Globex SA'));
+        $list = '_api/invoice/list?ledger='.$this->acme->getId().'&search=';
+
+        $found = $this->get($list.'dupont')['data'];
+        $this->assertSame(1, $found['pagination']['total']);
+        $this->assertSame((string) $sale->getId(), $found['items'][0]['entity']['id']);
+        $this->assertSame(1, $this->get($list.urlencode($sale->getNumber()))['data']['pagination']['total']);
+
+        // A draft without a party yet is found by its title.
+        $this->post('_api/invoice/create', ['ledger' => (string) $this->acme->getId(), 'title' => 'Website redesign', 'dateInvoice' => '2026-03-01']);
+        $this->assertSame(1, $this->get($list.'redesign')['data']['pagination']['total']);
+        $this->assertSame(0, $this->get($list.'nothing-of-the-kind')['data']['pagination']['total']);
+    }
+
     public function testAPaymentIsAllocatedThenTakenBack(): void
     {
         $this->signIn('anna');
@@ -114,6 +138,22 @@ class ApiTest extends AbstractAccountingTestCase
 
         $this->request('DELETE', '_api/allocation/delete/'.$allocation['entity']['id']);
         $this->assertSame('emitted', $this->get('_api/invoice/show/'.$invoice->getId())['data']['entity']['status']);
+    }
+
+    /**
+     * A line going out, once explained, is no longer listed among those
+     * still to explain; the one beside it, which nothing explains, is.
+     */
+    public function testALineGoingOutOnceExplainedIsNoLongerToExplain(): void
+    {
+        $this->signIn('anna');
+        $bank = $this->createBankAccount($this->acme);
+        $explained = $this->createTransaction($bank, -1210, label: 'PARKING');
+        $waiting = $this->createTransaction($bank, -5000, label: 'UNKNOWN');
+        $this->service(AllocationService::class)->allocateToAccount($explained, '6251');
+
+        $lines = $this->get('_api/bank-transaction/list?ledger='.$this->acme->getId().'&year=2026&unallocated=1')['data'];
+        $this->assertSame([(string) $waiting->getId()], array_map(fn (array $item) => $item['entity']['id'], $lines['items']));
     }
 
     public function testAClientReadsButDoesNotWrite(): void
@@ -335,6 +375,27 @@ class ApiTest extends AbstractAccountingTestCase
 
         $this->post('_api/invoice/emit/'.$id);
         $this->post('_api/invoice-item/update/'.$works['id'], ['title' => 'Late'], 400);
+    }
+
+    /**
+     * A line removed takes its amount off the total the document stores to
+     * be queried.
+     */
+    public function testALineRemovedLeavesTheStoredTotalOfItsDocument(): void
+    {
+        $this->signIn('anna');
+        $id = $this->post('_api/invoice/create', ['ledger' => (string) $this->acme->getId(), 'dateInvoice' => '2026-03-01'])['data']['entity']['id'];
+        $this->post('_api/invoice-item/create', ['invoice' => $id, 'title' => 'Design', 'priceRaw' => 50000]);
+        $works = $this->post('_api/invoice-item/create', ['invoice' => $id, 'title' => 'Works', 'priceRaw' => 10000])['data']['entity'];
+
+        $this->request('DELETE', '_api/invoice-item/delete/'.$works['id']);
+
+        // Read back from the database: what a query on the column sees.
+        $this->em()->clear();
+        $invoice = $this->em()->find(Invoice::class, $id);
+        $this->assertCount(1, $invoice->getItems());
+        $this->assertSame(60000, $invoice->calcPriceTotal());
+        $this->assertSame(60000, $invoice->getPriceTotal());
     }
 
     public function testDocumentsAreLinkedByHand(): void

@@ -77,9 +77,10 @@ class BankTransactionController extends AbstractAccountingApiController
         }
 
         if (self::getQueryOptionValue($request, self::QUERY_OPTION_UNALLOCATED, false)) {
-            // Active allocations covering less than the line: what the line still waits for.
+            // Active allocations not covering the line: what the line still waits
+            // for. They carry the sign of their line, as its amount does.
             $query->andWhere('line.transferPeer IS NULL')
-                ->andWhere('ABS(line.amount) > (SELECT COALESCE(SUM(allocation.amount), 0) FROM '.Allocation::class.' allocation WHERE allocation.transaction = line AND allocation.status <> :excluded)')
+                ->andWhere('line.amount <> (SELECT COALESCE(SUM(allocation.amount), 0) FROM '.Allocation::class.' allocation WHERE allocation.transaction = line AND allocation.status <> :excluded)')
                 ->setParameter('excluded', AllocationStatus::Excluded);
         }
 
