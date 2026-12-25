@@ -135,4 +135,33 @@ class PartyRepository extends AbstractRepository
 
         return $codes;
     }
+
+    /**
+     * The codes of the parties of the ledger holding one that starts with
+     * $start: what a new code made of that start could collide with, without
+     * reading every party of the ledger. The database may match a few more
+     * (it may not tell upper from lower case): codes are compared whole by
+     * whoever asks.
+     *
+     * @return list<string>
+     */
+    public function findUsedCodesStartingWith(
+        Ledger $ledger,
+        string $start
+    ): array {
+        $codes = [];
+        $parties = $this->createQueryBuilder('p')
+            ->where('p.ledger = :ledger')
+            ->andWhere('p.customerCode LIKE :start OR p.supplierCode LIKE :start')
+            ->setParameter('ledger', $ledger->getId(), UuidType::NAME)
+            ->setParameter('start', $start.'%')
+            ->getQuery()
+            ->getResult();
+
+        foreach ($parties as $party) {
+            array_push($codes, ...array_filter([$party->getCustomerCode(), $party->getSupplierCode()]));
+        }
+
+        return $codes;
+    }
 }

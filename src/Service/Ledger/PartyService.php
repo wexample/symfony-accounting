@@ -82,15 +82,15 @@ class PartyService
      */
     public function assignCodes(Party $party): void
     {
-        $used = $this->partyRepository->findUsedCodes($party->getLedger());
+        $given = [];
 
         if ($party->isCustomer() && ! $party->getCustomerCode()) {
-            $party->setCustomerCode($code = $this->buildCode('C', $party->getName(), $used));
-            $used[] = $code;
+            $party->setCustomerCode($code = $this->buildCode('C', $party->getName(), $this->usedCodes($party, 'C')));
+            $given[] = $code;
         }
 
         if ($party->isSupplier() && ! $party->getSupplierCode()) {
-            $party->setSupplierCode($this->buildCode('F', $party->getName(), $used));
+            $party->setSupplierCode($this->buildCode('F', $party->getName(), [...$this->usedCodes($party, 'F'), ...$given]));
         }
     }
 
@@ -102,8 +102,7 @@ class PartyService
         string $name,
         array $used
     ): string {
-        $ascii = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $name) ?: $name;
-        $base = $prefix.substr(strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $ascii)) ?: 'PARTY', 0, 12);
+        $base = $this->buildCodeBase($prefix, $name);
         $code = $base;
         $suffix = 1;
 
@@ -112,5 +111,29 @@ class PartyService
         }
 
         return $code;
+    }
+
+    private function buildCodeBase(
+        string $prefix,
+        string $name
+    ): string {
+        $ascii = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $name) ?: $name;
+
+        return $prefix.substr(strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $ascii)) ?: 'PARTY', 0, 12);
+    }
+
+    /**
+     * The codes of the party's ledger its new code could collide with: those
+     * starting as it will, buildCode() only ever adding a number to that
+     * start. Every code of the ledger would say the same, and the ledger of
+     * a shop holds a party for each of its customers.
+     *
+     * @return list<string>
+     */
+    private function usedCodes(
+        Party $party,
+        string $prefix
+    ): array {
+        return $this->partyRepository->findUsedCodesStartingWith($party->getLedger(), $this->buildCodeBase($prefix, $party->getName()));
     }
 }
