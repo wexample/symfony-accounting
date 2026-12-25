@@ -115,7 +115,9 @@ class AllocationAccountingService
         foreach ([$outgoing, $incoming] as $line) {
             $existing = $this->entryRepository->findBySource($line->getLedger(), self::SOURCE_TRANSFER, (string) $line->getId());
 
-            if ([] !== $existing) {
+            // An odd count means the line is booked; an even one, that every
+            // booking was reversed since: the line is booked again.
+            if (1 === count($existing) % 2) {
                 $entries[] = $existing[0];
 
                 continue;

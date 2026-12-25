@@ -23,6 +23,7 @@ use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
 use Wexample\SymfonyAccounting\Service\Ledger\LetteringService;
 use Wexample\SymfonyAccounting\Service\Ledger\PostingService;
+use Wexample\SymfonyAccounting\Service\Report\TrialBalanceService;
 use Wexample\SymfonyCheck\Service\CheckService;
 use Wexample\SymfonyPayment\Service\PaymentService;
 use Wexample\SymfonyRemotePayment\Class\BalanceMovement;
@@ -59,6 +60,24 @@ class BankTest extends AbstractAccountingTestCase
         $this->assertSame(2, $camt->count());
         $this->assertSame(1, $camt->balances);
         $this->assertSame(0, $import->importContent($bank, $this->fixture('camt053.xml'))->count());
+    }
+
+    /**
+     * An OFX file names the account by the bank's own number, not by its
+     * IBAN: it is taken on an account that has an IBAN. A file that does
+     * name another IBAN is still refused.
+     */
+    public function testAnOfxFileIsImportedOnAnAccountThatHasAnIban(): void
+    {
+        $ledger = $this->createLedger();
+        $bank = $this->createBankAccount($ledger)->setIban('FR76 3000 6000 0112 3456 7890 189');
+        $this->em()->flush();
+        $import = $this->service(BankImportService::class);
+
+        $this->assertSame(2, $import->importContent($bank, $this->fixture('statement.ofx'))->count());
+
+        $this->expectException(AccountingException::class);
+        $import->importContent($bank, str_replace('<ACCTID>00012345678', '<ACCTID>BE68 5390 0754 7034', $this->fixture('statement.ofx')));
     }
 
     public function testFullPayment(): void
@@ -201,6 +220,30 @@ class BankTest extends AbstractAccountingTestCase
         $this->assertCount(2, $entries);
         $this->assertSame(['5121:0/50000', '580:50000/0'], $this->describeLines($entries[0]));
         $this->assertSame(['5122:50000/0', '580:0/50000'], $this->describeLines($entries[1]));
+    }
+
+    /**
+     * A transfer linked to the wrong line, unlinked, then linked to the right
+     * one is booked again on both sides: nothing stays on the internal
+     * transfer account.
+     */
+    public function testATransferLinkedAgainAfterBeingUnlinkedIsBookedAgain(): void
+    {
+        $ledger = $this->createLedger();
+        $main = $this->createBankAccount($ledger);
+        $savings = $this->createBankAccount($ledger, 'Savings', '5122', journalCode: 'BQ');
+        $out = $this->createTransaction($main, -50000, '2026-04-01', 'VIR VERS EPARGNE');
+        $wrong = $this->createTransaction($savings, 50000, '2026-04-02', 'VIR DEPUIS COURANT');
+        $right = $this->createTransaction($savings, 50000, '2026-04-03', 'VIR DEPUIS COURANT');
+
+        $this->allocations()->linkTransfer($out, $wrong);
+        $this->allocations()->unlinkTransfer($out);
+        $this->allocations()->linkTransfer($out, $right);
+
+        $balance = $this->service(TrialBalanceService::class)->build($ledger);
+        $this->assertSame(-50000, $balance->getBalance('5121'));
+        $this->assertSame(50000, $balance->getBalance('5122'));
+        $this->assertSame(0, $balance->getBalance('580'));
     }
 
     public function testStripeCsvAndApiDoNotDuplicate(): void

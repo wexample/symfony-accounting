@@ -5,6 +5,7 @@ namespace Wexample\SymfonyAccounting\Service\Bank\Parser;
 use Wexample\SymfonyAccounting\Class\ParsedBalance;
 use Wexample\SymfonyAccounting\Class\ParsedStatement;
 use Wexample\SymfonyAccounting\Class\ParsedTransaction;
+use Wexample\SymfonyAccounting\Helper\IbanHelper;
 
 /**
  * OFX, versions 1 (SGML, leaf tags left open) and 2 (XML), which most French
@@ -37,7 +38,10 @@ class OfxBankStatementParser extends AbstractBankStatementParser
     ): ParsedStatement {
         $content = $this->toUtf8($content);
         $currency = $this->tag($content, 'CURDEF') ?? 'EUR';
-        $statement = new ParsedStatement($this->tag($content, 'ACCTID'), $currency);
+        // Most banks write their own account number in ACCTID, a few the IBAN:
+        // only an IBAN says which account the file is about.
+        $account = $this->tag($content, 'ACCTID');
+        $statement = new ParsedStatement(null !== $account && IbanHelper::isValid($account) ? $account : null, $currency);
 
         preg_match_all('/<STMTTRN>(.*?)(?:<\/STMTTRN>|(?=<STMTTRN>)|(?=<\/BANKTRANLIST>))/si', $content, $blocks);
 
