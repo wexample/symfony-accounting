@@ -4,12 +4,15 @@ namespace Wexample\SymfonyAccounting\Tests\Integration;
 
 use DateTimeImmutable;
 use Wexample\SymfonyAccounting\Class\LatePenaltyPolicy;
+use Wexample\SymfonyAccounting\Enum\FiscalYearStatus;
 use Wexample\SymfonyAccounting\Enum\InvoiceDirection;
 use Wexample\SymfonyAccounting\Enum\InvoiceStatus;
 use Wexample\SymfonyAccounting\Enum\InvoiceType;
 use Wexample\SymfonyAccounting\Enum\VatKind;
 use Wexample\SymfonyAccounting\Exception\AccountingException;
+use Wexample\SymfonyAccounting\Exception\ClosedFiscalYearException;
 use Wexample\SymfonyAccounting\Exception\InvoiceTransitionException;
+use Wexample\SymfonyAccounting\Exception\NoFiscalYearException;
 use Wexample\SymfonyAccounting\Repository\InvoiceRelationRepository;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceAccountingService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
@@ -18,6 +21,7 @@ use Wexample\SymfonyAccounting\Service\Invoice\InvoiceNumberingService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceWorkflow;
 use Wexample\SymfonyAccounting\Service\Invoice\LatePenaltyCalculator;
 use Wexample\SymfonyAccounting\Service\Jurisdiction\JurisdictionRegistry;
+use Wexample\SymfonyAccounting\Service\Ledger\FiscalYearService;
 use Wexample\SymfonyCheck\Service\CheckService;
 use Wexample\SymfonyMoney\Enum\PriceUnit;
 
@@ -111,6 +115,52 @@ class InvoiceTest extends AbstractAccountingTestCase
 
         $this->expectException(AccountingException::class);
         $this->factory()->addItem($invoice, 'Late item', 100);
+    }
+
+    /**
+     * A document booked when emitted is refused before its number is taken
+     * when no open fiscal year covers its date: it stays a draft, and its
+     * series keeps the number.
+     */
+    public function testEmissionIsRefusedBeforeTheNumberWhenNoOpenFiscalYearCoversTheDate(): void
+    {
+        $ledger = $this->createLedger();
+        $ledger->setInvoicePrefix('WEE');
+        $party = $this->createParty($ledger);
+        $numbering = $this->service(InvoiceNumberingService::class);
+
+        $early = $this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2027-01-02'));
+        $this->factory()->addItem($early, 'A', 1000);
+        $this->em()->flush();
+
+        try {
+            $this->emission()->emit($early);
+            $this->fail('No fiscal year covers 2027.');
+        } catch (NoFiscalYearException) {
+        }
+
+        $this->assertSame(InvoiceStatus::Draft, $early->getStatus());
+        $this->assertNull($early->getNumber());
+        $this->assertSame('BIL-WEE2027-0001', $numbering->peek($early));
+
+        // A closed year refuses the same way.
+        $late = $this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-02-01'));
+        $this->factory()->addItem($late, 'B', 1000);
+        $this->em()->flush();
+        $this->service(FiscalYearService::class)->getForDate($ledger, new DateTimeImmutable('2026-02-01'))->setStatus(FiscalYearStatus::Closed);
+
+        try {
+            $this->emission()->emit($late);
+            $this->fail('2026 is closed.');
+        } catch (ClosedFiscalYearException) {
+        }
+
+        $this->assertSame(InvoiceStatus::Draft, $late->getStatus());
+        $this->assertSame('BIL-WEE2026-0001', $numbering->peek($late));
+
+        // A ledger that does not book at emission emits whatever the year.
+        $ledger->setSettings(['auto_post_invoices' => false] + $ledger->getSettings());
+        $this->assertSame('BIL-WEE2027-0001', $this->emission()->emit($early)->getNumber());
     }
 
     public function testPurchaseNeedsTheSupplierNumber(): void

@@ -5,12 +5,15 @@ namespace Wexample\SymfonyAccounting\Service\Invoice;
 use DateTimeImmutable;
 use Doctrine\ORM\EntityManagerInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use Wexample\SymfonyAccounting\Entity\FiscalYear;
 use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Entity\Party;
 use Wexample\SymfonyAccounting\Enum\InvoiceStatus;
 use Wexample\SymfonyAccounting\Event\InvoiceEmittedEvent;
 use Wexample\SymfonyAccounting\Exception\AccountingException;
+use Wexample\SymfonyAccounting\Exception\ClosedFiscalYearException;
+use Wexample\SymfonyAccounting\Exception\NoFiscalYearException;
 use Wexample\SymfonyAccounting\Service\Jurisdiction\JurisdictionRegistry;
 use Wexample\SymfonyGeo\Entity\AddressSnapshot;
 use Wexample\SymfonyMoney\Service\ExchangeRateService;
@@ -96,6 +99,16 @@ class InvoiceEmissionService
             throw new AccountingException('A document total cannot be negative; emit a credit note instead.');
         }
 
+        // Booked as soon as it is emitted: without an open fiscal year for its
+        // date, the booking would be refused once the number is taken.
+        if ($invoice->getType()->isAccountable() && $invoice->getLedger()->getSetting('auto_post_invoices', true)) {
+            $fiscalYear = $this->entityManager->getRepository(FiscalYear::class)->findForDate($invoice->getLedger(), $invoice->getDateInvoice())
+                ?? throw new NoFiscalYearException($invoice->getDateInvoice());
+
+            if ($fiscalYear->isClosed()) {
+                throw new ClosedFiscalYearException($fiscalYear);
+            }
+        }
     }
 
     /**
