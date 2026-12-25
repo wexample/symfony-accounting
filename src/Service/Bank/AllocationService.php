@@ -12,7 +12,6 @@ use Wexample\SymfonyAccounting\Enum\AllocationStatus;
 use Wexample\SymfonyAccounting\Event\AllocationChangedEvent;
 use Wexample\SymfonyAccounting\Event\TransferLinkedEvent;
 use Wexample\SymfonyAccounting\Exception\AccountingException;
-use Wexample\SymfonyAccounting\Repository\AllocationRepository;
 use Wexample\SymfonyAccounting\Repository\BankTransactionRepository;
 use Wexample\SymfonyMoney\Service\ExchangeRateService;
 
@@ -28,7 +27,6 @@ class AllocationService
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
         private readonly EventDispatcherInterface $eventDispatcher,
-        private readonly AllocationRepository $allocationRepository,
         private readonly BankTransactionRepository $transactionRepository,
         private readonly ExchangeRateService $exchangeRateService,
     ) {
