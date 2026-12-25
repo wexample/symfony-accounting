@@ -127,19 +127,24 @@ class VatReturnService
             throw new AccountingException('This VAT period is already settled.');
         }
 
+        $this->assertNoDaySettled($ledger, $vatReturn->from, $vatReturn->to);
+
         $draft = (new EntryDraft(JournalType::Miscellaneous, $date ?? $vatReturn->to, 'VAT return '.$vatReturn->from->format('Y-m-d').' → '.$vatReturn->to->format('Y-m-d')))
             ->source(self::SOURCE_SETTLEMENT, $period);
 
         $collected = $this->chartService->getRoleNumber($ledger, AccountRole::VatCollected);
         $selfAssessed = $this->chartService->getRoleNumber($ledger, AccountRole::VatSelfAssessed);
         $deductible = $this->chartService->getRoleNumber($ledger, AccountRole::VatDeductible);
+        // The VAT of fixed assets leaves the account it was booked on.
+        $deductibleAssets = $this->roleNumbers($ledger, [AccountRole::VatDeductibleAssets])[0] ?? $deductible;
         $jurisdiction = $this->jurisdictionRegistry->forLedger($ledger);
 
         foreach ($vatReturn->lines as $line) {
             $code = $jurisdiction->getVatCode($line->code);
             $dueAccount = $code?->isSelfAssessed() ? $selfAssessed : $collected;
             $draft->add($dueAccount, $line->due);
-            $draft->add($deductible, -$line->deductible);
+            $draft->add($deductibleAssets, -$line->deductibleAssets);
+            $draft->add($deductible, -($line->deductible - $line->deductibleAssets));
         }
 
         $draft->add(AccountRole::VatCredit, -$vatReturn->previousCredit);
@@ -153,6 +158,30 @@ class VatReturnService
         }
 
         return $this->postingService->postDraft($ledger, $draft);
+    }
+
+    /**
+     * A period sharing days with a settled one would move their VAT a second
+     * time. A settlement keeps its period as its source ("from_to"); one
+     * reversed since — an even count of entries — no longer stands.
+     */
+    private function assertNoDaySettled(
+        Ledger $ledger,
+        DateTimeImmutable $from,
+        DateTimeImmutable $to
+    ): void {
+        $counts = array_count_values(array_map(
+            static fn (JournalEntry $entry) => (string) $entry->getSourceId(),
+            $this->entryRepository->findBy(['ledger' => $ledger, 'sourceType' => self::SOURCE_SETTLEMENT])
+        ));
+
+        foreach ($counts as $period => $count) {
+            [$settledFrom, $settledTo] = explode('_', (string) $period) + [1 => ''];
+
+            if (1 === $count % 2 && $settledFrom <= $to->format('Y-m-d') && $from->format('Y-m-d') <= $settledTo) {
+                throw new AccountingException(sprintf('The VAT of %s to %s is already settled.', $settledFrom, $settledTo));
+            }
+        }
     }
 
     /**

@@ -10,6 +10,8 @@ use Wexample\SymfonyAccounting\Exception\AccountingException;
 use Wexample\SymfonyAccounting\Service\Bank\AllocationService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
+use Wexample\SymfonyAccounting\Service\Ledger\PostingService;
+use Wexample\SymfonyAccounting\Service\Report\TrialBalanceService;
 use Wexample\SymfonyAccounting\Service\Vat\VatPeriodService;
 use Wexample\SymfonyAccounting\Service\Vat\VatPositionService;
 use Wexample\SymfonyAccounting\Service\Vat\VatReturnService;
@@ -80,6 +82,38 @@ class VatTest extends AbstractAccountingTestCase
         $this->vat()->settle($return);
     }
 
+    /**
+     * A period sharing days with one already settled is refused: their VAT
+     * would be moved to what is payable a second time. Once that settlement
+     * is reversed, or for a period beside it, the settlement goes through.
+     */
+    public function testAPeriodOverlappingASettledOneIsNotSettledAgain(): void
+    {
+        $ledger = $this->createLedger('BE');
+        $this->emitSale($ledger, $this->createParty($ledger), 100000, '2026-03-15');
+        $this->emitSale($ledger, $this->createParty($ledger, 'Client B'), 50000, '2026-04-10');
+        $settle = fn (string $from, string $to) => $this->vat()->settle($this->vat()->compute($ledger, new DateTimeImmutable($from), new DateTimeImmutable($to)));
+        $refused = function (string $from, string $to) use ($settle): void {
+            try {
+                $settle($from, $to);
+                $this->fail(sprintf('%s to %s shares days with a period already settled.', $from, $to));
+            } catch (AccountingException) {
+            }
+        };
+
+        // March settled alone, where the quarter was meant.
+        $march = $settle('2026-03-01', '2026-03-31');
+        $refused('2026-01-01', '2026-03-31');
+
+        $this->service(PostingService::class)->reverse($march);
+        $settle('2026-01-01', '2026-03-31');
+        $refused('2026-03-31', '2026-04-30');
+        $refused('2025-01-01', '2026-12-31');
+
+        $settle('2026-04-01', '2026-06-30');
+        $this->assertSame(-30000, $this->service(TrialBalanceService::class)->build($ledger)->getBalance('4455'));
+    }
+
     public function testCreditIsCarriedForward(): void
     {
         $ledger = $this->createLedger();
@@ -124,6 +158,29 @@ class VatTest extends AbstractAccountingTestCase
         $year = $this->vat()->compute($ledger, new DateTimeImmutable('2026-01-01'), new DateTimeImmutable('2026-12-31'));
         $this->assertSame(5500, $year->deposits);
         $this->assertSame(20000 - 5500, $year->getNet());
+    }
+
+    /**
+     * Settling empties each account of the VAT it holds: the deductible VAT
+     * of fixed assets leaves the account it was booked on, the rest its own.
+     */
+    public function testSettlingEmptiesTheAccountOfDeductibleVatOnFixedAssets(): void
+    {
+        $ledger = $this->createLedger('BE');
+        $supplier = $this->createParty($ledger, 'Supplier', customer: false, supplier: true);
+        $factory = $this->service(InvoiceFactory::class);
+        $purchase = $factory->create($ledger, direction: InvoiceDirection::Purchase, party: $supplier, dateInvoice: new DateTimeImmutable('2026-02-04'))
+            ->setNumber('P-'.uniqid());
+        $factory->addItem($purchase, 'Laptop', 150000, vatRate: 2000, accountNumber: '2400');
+        $factory->addItem($purchase, 'Paper', 10000, vatRate: 2000);
+        $this->service(InvoiceEmissionService::class)->emit($purchase);
+
+        $entry = $this->vat()->settle($this->vat()->compute($ledger, new DateTimeImmutable('2026-01-01'), new DateTimeImmutable('2026-03-31')));
+
+        $this->assertSame(['4452:0/30000', '4456:0/2000', '4453:32000/0'], $this->describeLines($entry));
+        $balance = $this->service(TrialBalanceService::class)->build($ledger);
+        $this->assertSame(0, $balance->getBalance('4452'));
+        $this->assertSame(0, $balance->getBalance('4456'));
     }
 
     public function testFixedAssetVatIsBookedApartAndThePositionReadsTheYear(): void

@@ -192,6 +192,8 @@ class OssService implements ResetInterface
             throw new AccountingException('This OSS period is already settled.');
         }
 
+        $this->assertNoDaySettled($ledger, $from, $to);
+
         $vat = array_sum(array_column($this->computeReturn($ledger, $from, $to), 'vat'));
 
         if (0 === $vat) {
@@ -204,6 +206,30 @@ class OssService implements ResetInterface
             ->add(AccountRole::VatPayable, -$vat);
 
         return $this->postingService->postDraft($ledger, $draft);
+    }
+
+    /**
+     * A period sharing days with a settled one would move their VAT a second
+     * time. A settlement keeps its period as its source ("from_to"); one
+     * reversed since — an even count of entries — no longer stands.
+     */
+    private function assertNoDaySettled(
+        Ledger $ledger,
+        DateTimeImmutable $from,
+        DateTimeImmutable $to
+    ): void {
+        $counts = array_count_values(array_map(
+            static fn (JournalEntry $entry) => (string) $entry->getSourceId(),
+            $this->entryRepository->findBy(['ledger' => $ledger, 'sourceType' => self::SOURCE_SETTLEMENT])
+        ));
+
+        foreach ($counts as $period => $count) {
+            [$settledFrom, $settledTo] = explode('_', (string) $period) + [1 => ''];
+
+            if (1 === $count % 2 && $settledFrom <= $to->format('Y-m-d') && $from->format('Y-m-d') <= $settledTo) {
+                throw new AccountingException(sprintf('The OSS VAT of %s to %s is already settled.', $settledFrom, $settledTo));
+            }
+        }
     }
 
     /**

@@ -65,6 +65,21 @@ class OssTest extends AbstractAccountingTestCase
     }
 
     /**
+     * A period sharing days with a quarter already settled is refused: its
+     * OSS VAT would be moved to what is payable a second time.
+     */
+    public function testAnOssPeriodOverlappingASettledOneIsNotSettledAgain(): void
+    {
+        $ledger = $this->createLedger(settings: ['default_vat_rate' => 2000, 'oss_registered' => true]);
+        $this->sell($ledger, $this->createParty($ledger, 'Pieter de Vries', 'NL'), 10000, '2026-03-10');
+        $oss = $this->service(OssService::class);
+        $oss->settle($ledger, new DateTimeImmutable('2026-01-01'), new DateTimeImmutable('2026-03-31'));
+
+        $this->expectException(AccountingException::class);
+        $oss->settle($ledger, new DateTimeImmutable('2026-03-01'), new DateTimeImmutable('2026-03-31'));
+    }
+
+    /**
      * What a checkout asks: past the threshold this year or the last, once the
      * year's distance sales — net of credit notes, drafts and domestic
      * sales left out — exceed 10 000 €.
