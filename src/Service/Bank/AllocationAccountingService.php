@@ -170,24 +170,24 @@ class AllocationAccountingService
                 continue;
             }
 
-            $code = $this->findChargedCode($invoice, $rate);
+            foreach ($this->chargedCodes($invoice, $rate, $vatLine->vat) as [$code, $vat]) {
+                // OSS VAT is booked as due at once, never pending.
+                if (str_starts_with((string) $code, 'S_OSS_')) {
+                    continue;
+                }
 
-            // OSS VAT is booked as due at once, never pending.
-            if (str_starts_with((string) $code, 'S_OSS_')) {
-                continue;
-            }
+                // What was booked pending: in the ledger's currency, and for a purchase
+                // cut by partial deduction.
+                $pending = $this->bookedPending($invoice, $code, $vat);
+                $share = RateHelper::mulDiv($pending, $paid, $invoice->calcPriceFinal());
 
-            // What was booked pending: in the ledger's currency, and for a purchase
-            // cut by partial deduction.
-            $pending = $this->bookedPending($invoice, $code, $vatLine->vat);
-            $share = RateHelper::mulDiv($pending, $paid, $invoice->calcPriceFinal());
-
-            if ($sale) {
-                $draft->add(AccountRole::VatCollectedPending, $side * $share, null, null, $code, VatRole::Tax);
-                $draft->add(AccountRole::VatCollected, -$side * $share, null, null, $code, VatRole::Tax);
-            } else {
-                $draft->add(AccountRole::VatDeductible, $side * $share, null, null, $code, VatRole::Tax);
-                $draft->add(AccountRole::VatDeductiblePending, -$side * $share, null, null, $code, VatRole::Tax);
+                if ($sale) {
+                    $draft->add(AccountRole::VatCollectedPending, $side * $share, null, null, $code, VatRole::Tax);
+                    $draft->add(AccountRole::VatCollected, -$side * $share, null, null, $code, VatRole::Tax);
+                } else {
+                    $draft->add(AccountRole::VatDeductible, $side * $share, null, null, $code, VatRole::Tax);
+                    $draft->add(AccountRole::VatDeductiblePending, -$side * $share, null, null, $code, VatRole::Tax);
+                }
             }
         }
     }
@@ -255,17 +255,35 @@ class AllocationAccountingService
         return $pending;
     }
 
-    private function findChargedCode(
+    /**
+     * The codes charging the VAT of a rate, each with its part of it: one as a
+     * rule, two when an OSS line stands beside a domestic one at that rate.
+     *
+     * @return list<array{?string, int}>
+     */
+    private function chargedCodes(
         Invoice $invoice,
-        int $rate
-    ): ?string {
+        int $rate,
+        int $vat
+    ): array {
+        $codes = [];
+
         foreach ($invoice->getItems() as $item) {
             if ($item->getPriceVat() === $rate && $item->getVatCode()) {
-                return $item->getVatCode();
+                $codes[$item->getVatCode()] = true;
             }
         }
 
-        return null;
+        if (count($codes) < 2) {
+            return [[array_key_first($codes), $vat]];
+        }
+
+        $taxes = $this->invoiceAccountingService->computeTaxes($invoice);
+
+        return array_map(
+            static fn (int|string $code) => [(string) $code, $taxes[$code] ?? 0],
+            array_keys($codes)
+        );
     }
 
     private function label(Allocation $allocation): string

@@ -7,7 +7,11 @@ use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Entity\Party;
 use Wexample\SymfonyAccounting\Enum\VatKind;
+use Wexample\SymfonyAccounting\Enum\VatRole;
 use Wexample\SymfonyAccounting\Exception\AccountingException;
+use Wexample\SymfonyAccounting\Service\Bank\AllocationAccountingService;
+use Wexample\SymfonyAccounting\Service\Bank\AllocationService;
+use Wexample\SymfonyAccounting\Service\Invoice\InvoiceAccountingService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
 use Wexample\SymfonyAccounting\Service\Vat\OssService;
@@ -142,5 +146,104 @@ class OssTest extends AbstractAccountingTestCase
         $company = $this->createParty($ledger, 'Dutch BV', 'NL', 'NL123456789B01');
 
         $this->assertSame(VatKind::IntraEuGoods, $this->sell($ledger, $company, 1000, '2026-01-10')->getItems()->first()->getVatKind());
+    }
+
+    /**
+     * Goods sent to an Austrian consumer and a service, both at 20 %: an OSS
+     * line and a domestic one, emitted.
+     */
+    private function sellGoodsAndAdvice(Ledger $ledger): Invoice
+    {
+        $factory = $this->service(InvoiceFactory::class);
+        $invoice = $factory->create($ledger, party: $this->createParty($ledger, 'Anna Gruber', 'AT'), dateInvoice: new DateTimeImmutable('2026-01-10'));
+        $factory->addItem($invoice, 'Lamp', 10000, goods: true);
+        $factory->addItem($invoice, 'Advice', 1000);
+        $this->em()->flush();
+
+        return $this->service(InvoiceEmissionService::class)->emit($invoice);
+    }
+
+    /**
+     * @return array<string, int> the VAT an entry credits, by code
+     */
+    private function vatCredited(object $entry): array
+    {
+        $vat = [];
+
+        foreach ($entry->getLines() as $line) {
+            if (VatRole::Tax === $line->getVatRole() && $line->getCredit() > 0) {
+                $vat[$line->getVatCode()] = ($vat[$line->getVatCode()] ?? 0) + $line->getCredit();
+            }
+        }
+
+        return $vat;
+    }
+
+    /**
+     * The document has one VAT amount for the rate the two lines share: each
+     * code books its part of it, and the two returns read their own.
+     */
+    public function testAnOssLineAndADomesticOneAtTheSameRateEachBookTheirOwnVat(): void
+    {
+        $ledger = $this->createLedger(settings: ['default_vat_rate' => 2000, 'oss_registered' => true]);
+        $invoice = $this->sellGoodsAndAdvice($ledger);
+
+        $this->assertSame(
+            ['S_OSS_AT_2000', 'S_DOM_2000'],
+            array_values(array_map(static fn ($item) => $item->getVatCode(), $invoice->getItems()->toArray()))
+        );
+        $this->assertSame(13200, $invoice->calcPriceFinal());
+
+        $entry = $this->entryOf($invoice);
+        $this->assertSame(['S_OSS_AT_2000' => 2000, 'S_DOM_2000' => 200], $this->vatCredited($entry));
+        // The customer, two sales accounts and two VAT accounts: nothing left over as rounding.
+        $this->assertCount(5, $entry->getLines());
+
+        $from = new DateTimeImmutable('2026-01-01');
+        $to = new DateTimeImmutable('2026-03-31');
+        $this->assertSame(
+            [['country' => 'AT', 'rate' => 2000, 'base' => 10000, 'vat' => 2000]],
+            $this->service(OssService::class)->computeReturn($ledger, $from, $to)
+        );
+        $this->assertSame(200, $this->service(VatReturnService::class)->compute($ledger, $from, $to)->getDue());
+    }
+
+    /**
+     * With VAT on payments, the domestic line's VAT waits for the payment and
+     * becomes due with it, whichever line comes first; the OSS one never waited.
+     */
+    public function testTheDomesticVatOfADocumentAlsoHoldingAnOssLineBecomesDueWhenPaid(): void
+    {
+        $ledger = $this->createLedger(settings: ['default_vat_rate' => 2000, 'oss_registered' => true]);
+        $ledger->setVatOnPayments(true);
+        $invoice = $this->sellGoodsAndAdvice($ledger);
+
+        $allocation = $this->service(AllocationService::class)->allocate(
+            $this->createTransaction($this->createBankAccount($ledger), 13200),
+            $invoice
+        );
+
+        $this->assertSame(
+            ['S_DOM_2000' => 200],
+            $this->vatCredited($this->service(AllocationAccountingService::class)->findEntry($allocation))
+        );
+    }
+
+    /**
+     * Written off in full, such a document takes back the VAT it charged, once.
+     */
+    public function testADocumentHoldingBothLinesWrittenOffTakesItsVatBackOnce(): void
+    {
+        $ledger = $this->createLedger(settings: ['default_vat_rate' => 2000, 'oss_registered' => true]);
+        $invoice = $this->sellGoodsAndAdvice($ledger);
+
+        $entry = $this->service(InvoiceAccountingService::class)->writeOff($invoice, 13200, new DateTimeImmutable('2026-06-30'));
+        $vat = 0;
+
+        foreach ($entry->getLines() as $line) {
+            $vat += VatRole::Tax === $line->getVatRole() ? $line->getDebit() : 0;
+        }
+
+        $this->assertSame(2200, $vat);
     }
 }

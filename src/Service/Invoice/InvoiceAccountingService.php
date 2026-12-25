@@ -85,7 +85,7 @@ class InvoiceAccountingService
             ->source(self::SOURCE, (string) $invoice->getId());
 
         $bases = $this->computeBases($invoice);
-        $breakdown = $invoice->calcPriceBreakdown();
+        $taxes = $this->computeTaxes($invoice, $bases);
         $total = 0;
 
         foreach ($bases as ['account' => $account, 'code' => $code, 'amount' => $amount]) {
@@ -104,7 +104,7 @@ class InvoiceAccountingService
             if (null === $code->accountRole) {
                 if ($code->isCharged()) {
                     // Non-deductible VAT: part of the cost, on the code's main account.
-                    $tax = $breakdown->getVatLine($code->rate)?->vat ?? RateHelper::rateOf($base, $code->rate);
+                    $tax = $taxes[$codeValue];
                     $total += $tax;
                     $draft->add($this->mainAccountOf($bases, $code->code), ($sale ? -1 : 1) * $side * $tax, null, null, $code->code, VatRole::Base);
                 }
@@ -113,7 +113,7 @@ class InvoiceAccountingService
             }
 
             if ($code->isCharged()) {
-                $tax = $breakdown->getVatLine($code->rate)?->vat ?? RateHelper::rateOf($base, $code->rate);
+                $tax = $taxes[$codeValue];
                 $total += $tax;
 
                 if (AccountRole::VatDeductible === $code->accountRole && $this->deductionPolicy->isPartial($ledger, (int) $invoice->getDateInvoice()->format('Y'))) {
@@ -194,19 +194,12 @@ class InvoiceAccountingService
         }
 
         $date ??= new DateTimeImmutable();
-        $jurisdiction = $this->jurisdictionRegistry->forLedger($invoice->getLedger());
         $draft = (new EntryDraft(JournalType::Miscellaneous, $date, 'Bad debt '.$invoice->getNumber()))
             ->piece($invoice->getNumber(), $invoice->getDateInvoice())
             ->source(self::SOURCE_WRITE_OFF, (string) $invoice->getId());
 
         $final = max(1, $invoice->calcPriceFinal());
-        $taxes = [];
-        foreach ($this->groupBasesByCode($this->computeBases($invoice)) as $codeValue => $base) {
-            $code = $this->getVatCode($jurisdiction, $codeValue);
-            if ($code?->isCharged()) {
-                $taxes[$code->code] = $invoice->calcPriceBreakdown()->getVatLine($code->rate)?->vat ?? 0;
-            }
-        }
+        $taxes = $this->computeTaxes($invoice);
 
         $vatShares = RateHelper::allocate(
             RateHelper::mulDiv($amount, array_sum($taxes), $final),
@@ -271,6 +264,49 @@ class InvoiceAccountingService
         }
 
         return array_values(array_filter($bases, fn (array $base) => 0 !== $base['amount']));
+    }
+
+    /**
+     * The VAT of each code the document charges. A document has one VAT amount
+     * per rate: where two codes share a rate — an OSS line beside a domestic
+     * one — each takes its part of it, in proportion of its base, to the cent.
+     *
+     * @param list<array{account: string, code: ?string, amount: int}>|null $bases those of computeBases(), when at hand
+     * @return array<string, int>
+     */
+    public function computeTaxes(
+        Invoice $invoice,
+        ?array $bases = null
+    ): array {
+        $jurisdiction = $this->jurisdictionRegistry->forLedger($invoice->getLedger());
+        $breakdown = $invoice->calcPriceBreakdown();
+        $basesByRate = [];
+
+        foreach ($this->groupBasesByCode($bases ?? $this->computeBases($invoice)) as $codeValue => $base) {
+            $code = $this->getVatCode($jurisdiction, $codeValue);
+
+            if ($code?->isCharged()) {
+                $basesByRate[$code->rate][$codeValue] = $base;
+            }
+        }
+
+        $taxes = [];
+
+        foreach ($basesByRate as $rate => $basesByCode) {
+            $vatLine = $breakdown->getVatLine($rate);
+
+            if (null === $vatLine) {
+                foreach ($basesByCode as $codeValue => $base) {
+                    $taxes[$codeValue] = RateHelper::rateOf($base, $rate);
+                }
+
+                continue;
+            }
+
+            $taxes += RateHelper::allocate($vatLine->vat, $basesByCode);
+        }
+
+        return $taxes;
     }
 
     public function resolveAccount(
