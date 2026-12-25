@@ -78,9 +78,10 @@ class OssService implements ResetInterface
         }
 
         $year = (int) $invoice->getDateInvoice()->format('Y');
+        $party = $invoice->getParty();
 
-        return $this->getDistanceSales($ledger, $year - 1) > self::THRESHOLD
-            || $this->getDistanceSales($ledger, $year, $invoice) + $this->eligibleBase($invoice) > self::THRESHOLD;
+        return $this->sumDistanceSales($ledger, $year - 1, null, $party) > self::THRESHOLD
+            || $this->sumDistanceSales($ledger, $year, $invoice, $party) + $this->eligibleBase($invoice) > self::THRESHOLD;
     }
 
     /**
@@ -125,14 +126,31 @@ class OssService implements ResetInterface
         int $year,
         ?Invoice $except = null
     ): int {
+        return $this->sumDistanceSales($ledger, $year, $except, $except?->getParty());
+    }
+
+    /**
+     * @param Party|null $billed The party being billed, if any: its sales are
+     *                           read whatever the database holds of it yet.
+     */
+    private function sumDistanceSales(
+        Ledger $ledger,
+        int $year,
+        ?Invoice $except,
+        ?Party $billed
+    ): int {
         $total = 0;
-        // Emitted sales of the counted types only, as the query selects them:
-        // the purchases, drafts and quotations of the year are not read.
-        $sales = $this->invoiceRepository->findEmittedSalesForPeriod(
+        // Emitted sales of the counted types only, and of those the ones the
+        // database can tell may be distance sales: the year's other sales, its
+        // purchases, drafts and quotations are not read. Each sale read is
+        // still tested below, and summed from its lines, as it always was.
+        $sales = $this->invoiceRepository->findEmittedSalesToConsumersAbroadForPeriod(
             $ledger,
             new DateTimeImmutable($year.'-01-01'),
             new DateTimeImmutable($year.'-12-31'),
             [InvoiceType::Bill, InvoiceType::Penalty, InvoiceType::CreditNote],
+            EuHelper::MEMBER_STATES,
+            $billed,
         );
 
         foreach ($sales as $invoice) {

@@ -127,7 +127,14 @@ class InvoiceController extends AbstractAccountingApiController
 
         self::applyQueryOptionYear($request, $query, 'invoice.dateInvoice');
 
-        return self::apiResponseQueryPage($request, $query, static fn (array $invoices) => $normalizer->normalizeCollection($invoices));
+        return self::apiResponseQueryPage($request, $query, static function (array $invoices) use ($repository, $normalizer): array {
+            // What each document is listed with, read for the page rather than document by document.
+            $repository->loadParties($invoices);
+            $repository->loadAmounts($invoices);
+            $repository->loadLinks($invoices);
+
+            return $normalizer->normalizeCollection($invoices);
+        });
     }
 
     #[Route(path: 'show/{id}', name: self::ROUTE_SHOW, methods: AbstractController::ROUTE_OPTIONS_METHOD_ONLY_GET, options: AbstractController::ROUTE_OPTIONS_ONLY_EXPOSE)]

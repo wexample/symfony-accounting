@@ -6,6 +6,7 @@ use DateTimeImmutable;
 use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Entity\Party;
+use Wexample\SymfonyAccounting\Enum\InvoiceDirection;
 use Wexample\SymfonyAccounting\Enum\VatKind;
 use Wexample\SymfonyAccounting\Enum\VatRole;
 use Wexample\SymfonyAccounting\Exception\AccountingException;
@@ -127,6 +128,116 @@ class OssTest extends AbstractAccountingTestCase
         $oss->reset();
         $this->assertSame(1000000, $oss->getDistanceSales($ledger, 2026));
         $this->assertFalse($oss->appliesToLedger($ledger, new DateTimeImmutable('2026-06-01')));
+    }
+
+    /**
+     * What counts toward the threshold: goods sent to a consumer of another
+     * EU country — a person, or whoever has no VAT number —, less what a
+     * credit note takes back. Not a company with a VAT number, a buyer outside
+     * the EU or of no country, a service, a purchase, a draft, another year.
+     */
+    public function testWhatCountsTowardTheThreshold(): void
+    {
+        $ledger = $this->createLedger();
+        $oss = $this->service(OssService::class);
+        $factory = $this->service(InvoiceFactory::class);
+        $german = $this->createParty($ledger, 'Hans Müller', 'DE');
+        // A person stays a consumer with a VAT number.
+        $french = $this->createParty($ledger, 'Jeanne Dupont', 'FR', 'FR12345678901');
+        $french->getOrganization()->setIndividual(true);
+        $stateless = $this->createParty($ledger, 'Nobody');
+        $stateless->getOrganization()->setCountry(null);
+        $this->em()->flush();
+
+        $this->sell($ledger, $german, 100000, '2026-01-10');
+        $this->sell($ledger, $german, 50000, '2026-01-11', goods: false);
+        $this->sell($ledger, $french, 20000, '2026-01-12');
+        $this->sell($ledger, $this->createParty($ledger, 'Dutch BV', 'NL', 'NL123456789B01'), 40000, '2026-01-13');
+        $this->sell($ledger, $this->createParty($ledger, 'Ola Nordmann', 'NO'), 80000, '2026-01-14');
+        $this->sell($ledger, $this->createParty($ledger, 'Jan Peeters', 'BE'), 160000, '2026-01-15');
+        $this->sell($ledger, $stateless, 320000, '2026-01-16');
+        $credit = $factory->createCreditNote($this->sell($ledger, $german, 7000, '2026-01-17'), null, 'Returned', new DateTimeImmutable('2026-01-18'));
+        $purchase = $factory->create($ledger, direction: InvoiceDirection::Purchase, party: $this->createParty($ledger, 'Lieferant', 'DE', customer: false, supplier: true), dateInvoice: new DateTimeImmutable('2026-01-19'))->setNumber('L-1');
+        $factory->addItem($purchase, 'Lamps', 640000, goods: true);
+        $factory->addItem($factory->create($ledger, party: $german, dateInvoice: new DateTimeImmutable('2026-01-20')), 'Lamp', 1280000, goods: true);
+        $this->em()->flush();
+        $emission = $this->service(InvoiceEmissionService::class);
+        $emission->emit($credit);
+        $emission->emit($purchase);
+
+        $this->assertSame(120000, $oss->getDistanceSales($ledger, 2026));
+        $this->assertSame(0, $oss->getDistanceSales($ledger, 2025));
+
+        // The same once nothing is in memory any more, as a request counts them.
+        $this->em()->clear();
+        $ledger = $this->em()->find(Ledger::class, $ledger->getId());
+        $this->assertSame(120000, $oss->getDistanceSales($ledger, 2026));
+
+        // Every sale to such a consumer, for who sells services delivered electronically.
+        $ledger->setSettings(['default_vat_rate' => 2000, 'oss_electronic_services' => true]);
+        $this->assertSame(170000, $oss->getDistanceSales($ledger, 2026));
+    }
+
+    /**
+     * A customer changed while it is billed, nothing saved yet, counts as it
+     * is by then: the sales it was already made turn into distance sales
+     * with it.
+     */
+    public function testACustomerChangedWhileBilledCountsAsItIsByThen(): void
+    {
+        $ledger = $this->createLedger();
+        $oss = $this->service(OssService::class);
+        $factory = $this->service(InvoiceFactory::class);
+        $buyer = $this->createParty($ledger, 'Müller GmbH', 'DE', 'DE123456789');
+        $this->sell($ledger, $buyer, 600000, '2026-01-10');
+        $this->assertSame(0, $oss->getDistanceSales($ledger, 2026));
+
+        // Its VAT number proved wrong: taken off, and the next sale drafted at once.
+        $buyer->getOrganization()->setVatNumber(null);
+        $draft = $factory->create($ledger, party: $buyer, dateInvoice: new DateTimeImmutable('2026-02-10'));
+        $factory->addItem($draft, 'Lamp', 500000, goods: true);
+
+        $this->assertSame(600000, $oss->getDistanceSales($ledger, 2026, $draft));
+        $this->assertTrue($oss->applies($draft));
+    }
+
+    /**
+     * The year's distance sales are counted by reading them alone, not the
+     * year's other sales, and in the same statements whatever their number.
+     */
+    public function testCountingTheDistanceSalesReadsThoseSalesOnly(): void
+    {
+        $cost = function (int $distance, int $domestic): array {
+            $ledger = $this->createLedger();
+
+            for ($index = 1; $index <= $distance; ++$index) {
+                $this->sell($ledger, $this->createParty($ledger, 'Hans '.$index, 'DE'), 10000, '2026-01-10');
+            }
+
+            for ($index = 1; $index <= $domestic; ++$index) {
+                $this->sell($ledger, $this->createParty($ledger, 'Jan '.$index, 'BE'), 10000, '2026-01-11');
+            }
+
+            // As a request finds them: its ledger read, and nothing else yet.
+            $this->em()->clear();
+            $ledger = $this->em()->find(Ledger::class, $ledger->getId());
+            $ledger->getCountry()->getIsoAlpha2Code();
+
+            $statements = $this->statementsOf(function () use ($ledger, $distance) {
+                $this->assertSame(10000 * $distance, $this->service(OssService::class)->getDistanceSales($ledger, 2026));
+            });
+
+            return [count($statements), count($this->em()->getUnitOfWork()->getIdentityMap()[Invoice::class] ?? [])];
+        };
+
+        [$fewStatements, $fewRead] = $cost(2, 4);
+        [$manyStatements, $manyRead] = $cost(6, 12);
+
+        $this->assertSame(
+            [$fewStatements, 2, 6],
+            [$manyStatements, $fewRead, $manyRead],
+            sprintf('%d statements and %d sales read for 2 distance sales among 6, %d statements and %d sales read for 6 among 18.', $fewStatements, $fewRead, $manyStatements, $manyRead)
+        );
     }
 
     public function testARegisteredLedgerUsesTheOssFromTheFirstSaleAndElectronicServicesCount(): void

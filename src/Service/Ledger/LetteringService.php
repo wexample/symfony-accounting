@@ -138,10 +138,9 @@ class LetteringService
             throw new AccountingException('Lettered lines must cancel each other out.');
         }
 
-        $letter = LetterHelper::next(array_map(
-            fn (EntryLine $l) => $l->getLetter(),
-            $this->lineRepository->findForAccount($account->getLedger(), $account)
-        ));
+        // After the highest letter of the account: its letters are enough to
+        // say it, the lines carrying them are not read.
+        $letter = LetterHelper::next($this->lineRepository->findLetters($account->getLedger(), $account));
 
         foreach ($lines as $line) {
             $line->setLetter($letter, $this->latestDate($lines));
@@ -156,7 +155,9 @@ class LetteringService
         Account $account,
         string $letter
     ): void {
-        foreach ($this->lineRepository->findForAccount($account->getLedger(), $account) as $line) {
+        // The lines the database finds under that letter, each still asked
+        // its own: the account's other lines are not read.
+        foreach ($this->lineRepository->findLettered($account->getLedger(), $account, $letter) as $line) {
             if ($line->getLetter() === $letter) {
                 $line->setLetter(null);
             }

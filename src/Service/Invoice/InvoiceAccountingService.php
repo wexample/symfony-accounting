@@ -8,6 +8,7 @@ use Wexample\SymfonyAccounting\Class\VatCode;
 use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\InvoiceItem;
 use Wexample\SymfonyAccounting\Entity\JournalEntry;
+use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Enum\AccountRole;
 use Wexample\SymfonyAccounting\Enum\InvoiceType;
 use Wexample\SymfonyAccounting\Enum\JournalType;
@@ -52,6 +53,26 @@ class InvoiceAccountingService
         $entries = $this->entryRepository->findBySource($invoice->getLedger(), self::SOURCE, (string) $invoice->getId());
 
         return $entries[0] ?? null;
+    }
+
+    /**
+     * Which of these documents of a ledger have their entry, as findEntry()
+     * would say of each, asked of the books once for all of them.
+     *
+     * @param iterable<Invoice> $invoices
+     * @return array<string, true> Keyed by the id of the documents that have one.
+     */
+    public function findBooked(
+        Ledger $ledger,
+        iterable $invoices
+    ): array {
+        $ids = [];
+
+        foreach ($invoices as $invoice) {
+            $ids[] = (string) $invoice->getId();
+        }
+
+        return $this->entryRepository->findSourceIdsWithEntry($ledger, self::SOURCE, $ids);
     }
 
     /**

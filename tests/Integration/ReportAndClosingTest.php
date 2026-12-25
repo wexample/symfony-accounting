@@ -4,15 +4,21 @@ namespace Wexample\SymfonyAccounting\Tests\Integration;
 
 use DateTimeImmutable;
 use Wexample\SymfonyAccounting\Class\EntryDraft;
+use Wexample\SymfonyAccounting\Checker\FiscalYearChecker;
 use Wexample\SymfonyAccounting\Class\ReportDefinition;
+use Wexample\SymfonyAccounting\Entity\FiscalYear;
+use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Enum\AccountRole;
+use Wexample\SymfonyAccounting\Enum\AllocationStatus;
 use Wexample\SymfonyAccounting\Enum\InvoiceDirection;
+use Wexample\SymfonyAccounting\Enum\InvoiceType;
 use Wexample\SymfonyAccounting\Enum\JournalType;
 use Wexample\SymfonyAccounting\Exception\AccountingException;
 use Wexample\SymfonyAccounting\Exception\ClosedFiscalYearException;
 use Wexample\SymfonyAccounting\Repository\FiscalYearRepository;
 use Wexample\SymfonyAccounting\Repository\JournalEntryRepository;
 use Wexample\SymfonyAccounting\Service\Bank\AllocationService;
+use Wexample\SymfonyAccounting\Service\Invoice\InvoiceAccountingService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
 use Wexample\SymfonyAccounting\Service\Ledger\FiscalYearClosingService;
@@ -167,6 +173,105 @@ class ReportAndClosingTest extends AbstractAccountingTestCase
         $this->expectException(ClosedFiscalYearException::class);
         $this->service(PostingService::class)->postDraft($ledger, (new EntryDraft(JournalType::Miscellaneous, new DateTimeImmutable('2026-12-31'), 'Late'))
             ->debit('627', 100)->credit('5121', 100));
+    }
+
+    /**
+     * What the check of a year counts before it is closed: the documents
+     * emitted and not booked, the drafts holding lines, and for each bank
+     * account the lines not explained — the half of a transfer is — and the
+     * allocations left to validate.
+     */
+    public function testTheCheckOfAYearCountsWhatIsLeftToDo(): void
+    {
+        $ledger = $this->createLedger(settings: ['default_vat_rate' => 2000, 'auto_post_invoices' => false]);
+        $party = $this->createParty($ledger);
+        $factory = $this->service(InvoiceFactory::class);
+        $allocations = $this->service(AllocationService::class);
+
+        foreach ([$this->emitSale($ledger, $party, 10000, '2026-02-01'), $this->emitSale($ledger, $party, 20000, '2026-02-02')] as $sale) {
+            $this->service(InvoiceAccountingService::class)->book($sale);
+        }
+
+        // Emitted and left out of the books.
+        $this->emitSale($ledger, $party, 30000, '2026-02-03');
+        // A draft with a line counts; an empty one does not, nor a quotation.
+        $factory->addItem($factory->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-02-04')), 'Drafted', 1000);
+        $factory->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-02-05'));
+        $factory->addItem($factory->create($ledger, InvoiceType::Quotation, party: $party, dateInvoice: new DateTimeImmutable('2026-02-06')), 'Quoted', 1000);
+        $this->em()->flush();
+
+        $main = $this->createBankAccount($ledger);
+        $savings = $this->createBankAccount($ledger, 'Savings', '5122');
+        $this->createTransaction($main, 7000, '2026-03-01', 'Not explained');
+        $allocations->allocateToAccount($this->createTransaction($main, -1500, '2026-03-02', 'Explained'), '627');
+        $allocations->allocateToAccount($this->createTransaction($main, -900, '2026-03-03', 'To validate'), '627', status: AllocationStatus::Pending);
+        $allocations->allocateToAccount($this->createTransaction($main, -4000, '2026-03-04', 'Explained in part'), '627', 1000);
+        $allocations->linkTransfer($this->createTransaction($main, -5000, '2026-03-05', 'To savings'), $this->createTransaction($savings, 5000, '2026-03-05', 'From main'));
+
+        $this->assertSame([
+            ['fiscal_year.documents_not_booked', ['count' => 1]],
+            ['fiscal_year.documents_not_emitted', ['count' => 1]],
+            ['fiscal_year.bank_lines_unexplained', ['account' => 'Main bank', 'count' => 2]],
+            ['fiscal_year.allocations_to_validate', ['account' => 'Main bank', 'count' => 1]],
+        ], $this->checkAsARequestDoes($ledger));
+    }
+
+    /**
+     * The check of a year sends the same statements whatever the year holds:
+     * the entries of its documents, the lines of its drafts, the allocations
+     * of its bank lines and the transfers they are half of are read together.
+     */
+    public function testTheCheckOfAYearCostsTheSameWhateverTheYearHolds(): void
+    {
+        $cost = function (int $count): int {
+            $ledger = $this->createLedger();
+            $party = $this->createParty($ledger);
+            $bank = $this->createBankAccount($ledger);
+            $factory = $this->service(InvoiceFactory::class);
+
+            for ($index = 1; $index <= $count; ++$index) {
+                $this->emitSale($ledger, $party, 10000, '2026-02-0'.$index);
+                $factory->addItem($factory->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-02-1'.$index)), 'Drafted', 1000);
+                $this->createTransaction($bank, 7000, '2026-03-0'.$index, 'Not explained '.$index);
+                $this->service(AllocationService::class)->allocateToAccount($this->createTransaction($bank, -900, '2026-03-1'.$index, 'To validate '.$index), '627', status: AllocationStatus::Pending);
+            }
+
+            $this->em()->flush();
+            $findings = [];
+            $statements = $this->statementsOf(function () use ($ledger, &$findings) {
+                $findings = $this->checkAsARequestDoes($ledger);
+            });
+            $this->assertSame([
+                ['fiscal_year.documents_not_emitted', ['count' => $count]],
+                ['fiscal_year.bank_lines_unexplained', ['account' => 'Main bank', 'count' => $count]],
+                ['fiscal_year.allocations_to_validate', ['account' => 'Main bank', 'count' => $count]],
+            ], $findings);
+
+            return count($statements);
+        };
+
+        $few = $cost(2);
+        $many = $cost(6);
+        $this->assertSame($few, $many, sprintf('%d statements to check a year of 2 sales, 2 drafts and 4 bank lines, %d for three times as many.', $few, $many));
+    }
+
+    /**
+     * What the check finds in the year of the ledger, read as a request reads
+     * it: nothing in memory but the year.
+     *
+     * @return list<array{0: string, 1: array<string, scalar|null>}>
+     */
+    private function checkAsARequestDoes(Ledger $ledger): array
+    {
+        $id = $this->service(FiscalYearService::class)->getForDate($ledger, new DateTimeImmutable('2026-06-01'))->getId();
+        $this->em()->clear();
+        $findings = [];
+
+        foreach ($this->service(FiscalYearChecker::class)->check($this->em()->find(FiscalYear::class, $id)) as $finding) {
+            $findings[] = [$finding->code, $finding->parameters];
+        }
+
+        return $findings;
     }
 
     public function testClosingIsBlockedByErrors(): void

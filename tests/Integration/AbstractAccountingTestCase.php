@@ -83,6 +83,22 @@ abstract class AbstractAccountingTestCase extends KernelTestCase
         return static::getContainer()->get($id);
     }
 
+    /**
+     * The SQL statements a piece of work sends, as the connection's debug
+     * middleware keeps them — the list the profiler shows: what a read costs
+     * is counted on it.
+     *
+     * @return list<string>
+     */
+    protected function statementsOf(callable $work): array
+    {
+        $holder = static::getContainer()->get('doctrine.debug_data_holder');
+        $holder->reset();
+        $work();
+
+        return array_column($holder->getData()['default'] ?? [], 'sql');
+    }
+
     protected function createLedger(
         string $countryCode = 'BE',
         string $fiscalYearStart = '2026-01-01',

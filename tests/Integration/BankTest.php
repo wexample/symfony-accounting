@@ -4,8 +4,14 @@ namespace Wexample\SymfonyAccounting\Tests\Integration;
 
 use DateTimeImmutable;
 use Wexample\SymfonyAccounting\Class\EntryDraft;
+use Wexample\SymfonyAccounting\Entity\Account;
+use Wexample\SymfonyAccounting\Entity\BankAccount;
 use Wexample\SymfonyAccounting\Entity\BankStatement;
+use Wexample\SymfonyAccounting\Entity\BankTransaction;
+use Wexample\SymfonyAccounting\Entity\EntryLine;
 use Wexample\SymfonyAccounting\Entity\ImportPattern;
+use Wexample\SymfonyAccounting\Entity\Invoice;
+use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Enum\AllocationStatus;
 use Wexample\SymfonyAccounting\Enum\InvoiceDirection;
 use Wexample\SymfonyAccounting\Enum\InvoiceStatus;
@@ -379,6 +385,96 @@ class BankTest extends AbstractAccountingTestCase
         $this->assertNull($letterOf($c));
     }
 
+    /**
+     * Lines lettered by hand take the letter after the highest their account
+     * holds, not the first one free; a letter taken back leaves its lines,
+     * on that account alone.
+     */
+    public function testLettersGivenByHandFollowTheHighestAndAreTakenBackTogether(): void
+    {
+        $ledger = $this->createLedger();
+        $bank = $this->createBankAccount($ledger);
+        $party = $this->createParty($ledger);
+        $lettering = $this->service(LetteringService::class);
+        $pairs = array_map(
+            fn (int $day) => $this->linesOfASalePaid($this->emitSale($ledger, $party, 1000 * $day, '2026-03-0'.$day), $bank),
+            [1, 2, 3, 4]
+        );
+        $letters = static fn (array $pairs) => array_map(static fn (array $pair) => array_map(static fn (EntryLine $line) => $line->getLetter(), $pair), $pairs);
+
+        $this->assertSame('A', $lettering->letterLines($pairs[0]));
+        $this->assertSame('B', $lettering->letterLines($pairs[1]));
+        // What the books can pair on their own follows on.
+        $this->assertSame(2, $lettering->letterLedger($ledger));
+        $this->assertSame([['A', 'A'], ['B', 'B'], ['C', 'C'], ['D', 'D']], $letters($pairs));
+
+        $customers = $pairs[0][0]->getAccount();
+        $lettering->unletter($customers, 'B');
+        $this->assertSame([['A', 'A'], [null, null], ['C', 'C'], ['D', 'D']], $letters($pairs));
+        $this->assertSame('E', $lettering->letterLines($pairs[1]));
+
+        // Another account counts its own letters, and keeps them.
+        $purchase = $this->service(InvoiceFactory::class)->create($ledger, direction: InvoiceDirection::Purchase, party: $this->createParty($ledger, 'Supplier', customer: false, supplier: true), dateInvoice: new DateTimeImmutable('2026-03-05'))->setNumber('S-1');
+        $this->service(InvoiceFactory::class)->addItem($purchase, 'Hosting', 5000);
+        $this->service(InvoiceEmissionService::class)->emit($purchase);
+        $supplied = $this->linesOfASalePaid($purchase, $bank, '401');
+        $this->assertSame('A', $lettering->letterLines($supplied));
+        $lettering->unletter($customers, 'A');
+        $this->assertSame([[null, null], ['E', 'E'], ['C', 'C'], ['D', 'D']], $letters($pairs));
+        $this->assertSame([['A', 'A']], $letters([$supplied]));
+    }
+
+    /**
+     * Lettering two lines by hand, or taking a letter back, reads the lines
+     * concerned, not every line booked on their account.
+     */
+    public function testLetteringByHandReadsTheLinesConcernedOnly(): void
+    {
+        $ledger = $this->createLedger();
+        $bank = $this->createBankAccount($ledger);
+        $party = $this->createParty($ledger);
+        $lettering = $this->service(LetteringService::class);
+        $pairs = array_map(
+            fn (int $day) => $this->linesOfASalePaid($this->emitSale($ledger, $party, 1000 * $day, '2026-03-0'.$day), $bank),
+            [1, 2, 3, 4, 5]
+        );
+        $lettering->letterLines($pairs[0]);
+        $lettering->letterLines($pairs[1]);
+        $ids = array_map(static fn (EntryLine $line) => $line->getId(), $pairs[2]);
+        $customers = $pairs[0][0]->getAccount()->getId();
+        $read = fn () => count($this->em()->getUnitOfWork()->getIdentityMap()[EntryLine::class] ?? []);
+
+        // As a request finds them: the lines ticked, and nothing else.
+        $this->em()->clear();
+        $this->assertSame('C', $lettering->letterLines(array_map(fn ($id) => $this->em()->find(EntryLine::class, $id), $ids)));
+        $lettered = $read();
+
+        $this->em()->clear();
+        $lettering->unletter($this->em()->find(Account::class, $customers), 'A');
+        $unlettered = $read();
+        $this->assertSame([null, null], array_map(static fn (EntryLine $line) => $line->getLetter(), array_map(fn (EntryLine $line) => $this->em()->find(EntryLine::class, $line->getId()), $pairs[0])));
+
+        $this->assertSame([2, 2], [$lettered, $unlettered], sprintf('%d lines read to letter two of the ten of the account, %d to take back a letter two of them carry.', $lettered, $unlettered));
+    }
+
+    /**
+     * A document paid in full by a bank line: its line on the party's account
+     * and the payment's, which cancel each other out.
+     *
+     * @return array{0: EntryLine, 1: EntryLine}
+     */
+    private function linesOfASalePaid(
+        Invoice $invoice,
+        BankAccount $bank,
+        string $account = '411'
+    ): array {
+        $amount = $invoice->calcRemainingAmount() * $invoice->getPaymentSign();
+        $allocation = $this->allocations()->allocate($this->createTransaction($bank, $amount, label: 'Payment of '.$invoice->getNumber()), $invoice);
+        $line = static fn ($entry) => $entry->getLines()->filter(static fn (EntryLine $line) => $account === $line->getAccount()->getNumber())->first();
+
+        return [$line($this->entryOf($invoice)), $line($this->service(AllocationAccountingService::class)->findEntry($allocation))];
+    }
+
     public function testVatOnPaymentsBecomesDueWhenPaid(): void
     {
         $ledger = $this->createLedger();
@@ -411,5 +507,89 @@ class BankTest extends AbstractAccountingTestCase
             ['5121:0/1210', '6251:1000/0', '4456:210/0'],
             $this->describeLines($this->service(AllocationAccountingService::class)->findEntry($direct))
         );
+    }
+
+    /**
+     * The lines of a bank page keep their order and say what is left to
+     * explain of each: the latest of an account, the newest first, within the
+     * dates and the number asked; those left to explain, the oldest first.
+     */
+    public function testTheLinesOfABankPageKeepTheirOrderAndWhatIsLeftOfEach(): void
+    {
+        $ledger = $this->createLedger();
+        $bank = $this->createBankAccount($ledger);
+        $savings = $this->createBankAccount($ledger, 'Savings', '5122');
+        $repository = $this->service(BankTransactionRepository::class);
+
+        $this->allocations()->allocate($this->createTransaction($bank, 12000, '2026-03-01', 'Paid bill'), $this->emitSale($ledger, $this->createParty($ledger)));
+        $this->allocations()->allocateToAccount($this->createTransaction($bank, -5000, '2026-03-02', 'Explained in part'), '6251', 2000);
+        $this->createTransaction($bank, 7000, '2026-03-03', 'Not explained');
+        // A refusal explains nothing.
+        $this->allocations()->exclude($this->allocations()->allocateToAccount($this->createTransaction($bank, -900, '2026-03-04', 'Refused'), '627'));
+        $this->createTransaction($savings, 300, '2026-03-05', 'Elsewhere');
+        // As a request finds them: nothing read yet.
+        $this->em()->clear();
+
+        $describe = static fn (array $lines) => array_map(
+            static fn (BankTransaction $line) => [$line->getLabel(), $line->getUnallocatedAmount(), $line->isSettled()],
+            $lines
+        );
+        $refused = ['Refused', -900, false];
+        $open = ['Not explained', 7000, false];
+        $part = ['Explained in part', -3000, false];
+        $paid = ['Paid bill', 0, true];
+        $elsewhere = ['Elsewhere', 300, false];
+
+        $this->assertSame([$refused, $open, $part, $paid], $describe($repository->findLatest($bank)));
+        $this->assertSame([$refused, $open], $describe($repository->findLatest($bank, limit: 2)));
+        // From a day, up to another left out.
+        $this->assertSame([$open, $part], $describe($repository->findLatest($bank, new DateTimeImmutable('2026-03-02'), new DateTimeImmutable('2026-03-04'))));
+        $this->assertSame([$elsewhere, $refused, $open, $part, $paid], $describe($repository->findLatest([$bank, $savings])));
+
+        $this->assertSame([$part, $open], $describe($repository->findUnsettled($ledger, limit: 2)));
+        $this->assertSame([$part, $open, $refused], $describe($repository->findUnsettled($ledger, $bank, 10)));
+        $this->assertSame([$part, $open, $refused, $elsewhere], $describe($repository->findUnsettled($ledger)));
+    }
+
+    /**
+     * The lines of a bank page say what is left to explain of each without
+     * reading their allocations line after line: the same statements whatever
+     * their number, for the latest of an account as for those left to explain.
+     */
+    public function testTheLinesOfABankPageCostTheSameWhateverTheirNumber(): void
+    {
+        $repository = $this->service(BankTransactionRepository::class);
+        $cost = function (int $count, callable $read): int {
+            $ledger = $this->createLedger();
+            $bank = $this->createBankAccount($ledger);
+
+            for ($index = 1; $index <= $count; ++$index) {
+                $this->allocations()->allocateToAccount($this->createTransaction($bank, -5000, '2026-03-0'.$index, 'Line '.$index), '6251', 2000);
+            }
+
+            $this->em()->clear();
+
+            return count($this->statementsOf(function () use ($read, $ledger, $bank, $count) {
+                $lines = $read($ledger, $bank);
+                $this->assertCount($count, $lines);
+
+                foreach ($lines as $line) {
+                    $this->assertSame([-3000, false], [$line->getUnallocatedAmount(), $line->isSettled()]);
+                }
+            }));
+        };
+
+        $latest = static fn (Ledger $ledger, BankAccount $bank) => $repository->findLatest($bank);
+        $unsettled = static fn (Ledger $ledger, BankAccount $bank) => $repository->findUnsettled($ledger, limit: 200);
+        $few = [$cost(2, $latest), $cost(2, $unsettled)];
+        $many = [$cost(6, $latest), $cost(6, $unsettled)];
+
+        $this->assertSame($few, $many, sprintf(
+            '%d statements for the 2 latest lines of an account and %d for 6; %d for 2 lines left to explain and %d for 6.',
+            $few[0],
+            $many[0],
+            $few[1],
+            $many[1]
+        ));
     }
 }

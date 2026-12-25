@@ -10,6 +10,7 @@ use Wexample\SymfonyAccounting\Entity\BankAccount;
 use Wexample\SymfonyAccounting\Entity\BankTransaction;
 use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Enum\AllocationStatus;
+use Wexample\SymfonyAccounting\Repository\Traits\GroupedReadRepositoryTrait;
 use Wexample\SymfonyHelpers\Repository\AbstractRepository;
 
 /**
@@ -18,6 +19,8 @@ use Wexample\SymfonyHelpers\Repository\AbstractRepository;
  */
 class BankTransactionRepository extends AbstractRepository
 {
+    use GroupedReadRepositoryTrait;
+
     public static function getEntityClassName(): string
     {
         return BankTransaction::class;
@@ -46,6 +49,9 @@ class BankTransactionRepository extends AbstractRepository
     }
 
     /**
+     * The lines of an account over a period, their allocations with them:
+     * whoever reads them asks each what explains it.
+     *
      * @return BankTransaction[] Oldest first.
      */
     public function findForPeriod(
@@ -53,6 +59,34 @@ class BankTransactionRepository extends AbstractRepository
         ?DateTimeInterface $from = null,
         ?DateTimeInterface $to = null
     ): array {
+        $lines = $this->queryForPeriod($bankAccount, $from, $to)->getQuery()->getResult();
+        $this->readCollections($lines, 'allocations');
+
+        return $lines;
+    }
+
+    /**
+     * Those of the lines of findForPeriod() another line names as the other
+     * half of a transfer — what isTransferTarget() says of each, asked once.
+     *
+     * @return BankTransaction[]
+     */
+    public function findTransferTargetsForPeriod(
+        BankAccount $bankAccount,
+        ?DateTimeInterface $from = null,
+        ?DateTimeInterface $to = null
+    ): array {
+        return $this->queryForPeriod($bankAccount, $from, $to)
+            ->andWhere('EXISTS (SELECT 1 FROM '.BankTransaction::class.' s WHERE s.transferPeer = t)')
+            ->getQuery()
+            ->getResult();
+    }
+
+    private function queryForPeriod(
+        BankAccount $bankAccount,
+        ?DateTimeInterface $from,
+        ?DateTimeInterface $to
+    ): QueryBuilder {
         $builder = $this->createQueryBuilder('t')
             ->where('t.bankAccount = :account')
             ->setParameter('account', $bankAccount->getId(), UuidType::NAME)
@@ -67,7 +101,7 @@ class BankTransactionRepository extends AbstractRepository
             $builder->andWhere('t.date <= :to')->setParameter('to', \DateTimeImmutable::createFromInterface($to)->setTime(0, 0), 'date_immutable');
         }
 
-        return $builder->getQuery()->getResult();
+        return $builder;
     }
 
     /**
@@ -93,7 +127,9 @@ class BankTransactionRepository extends AbstractRepository
     }
 
     /**
-     * The latest lines of an account, or of all the shares of one, the newest first.
+     * The latest lines of an account, or of all the shares of one, the newest
+     * first, their allocations with them: each is listed with what is left to
+     * explain of it.
      *
      * @param BankAccount|list<BankAccount> $bankAccount
      *
@@ -119,7 +155,11 @@ class BankTransactionRepository extends AbstractRepository
             $builder->andWhere('t.date < :to')->setParameter('to', \DateTimeImmutable::createFromInterface($to)->setTime(0, 0), 'date_immutable');
         }
 
-        return $builder->getQuery()->getResult();
+        $lines = $builder->getQuery()->getResult();
+        // Read for the lines kept, after them: joined, they would count in the limit.
+        $this->readCollections($lines, 'allocations');
+
+        return $lines;
     }
 
     /**
@@ -174,7 +214,8 @@ class BankTransactionRepository extends AbstractRepository
     }
 
     /**
-     * Lines not fully explained yet (no transfer, allocations not covering them).
+     * Lines not fully explained yet (no transfer, allocations not covering
+     * them), their allocations with them.
      *
      * @return BankTransaction[]
      */
@@ -187,12 +228,15 @@ class BankTransactionRepository extends AbstractRepository
 
         if (null === $limit) {
             // All of them: their allocations with them, read once.
-            $builder->leftJoin('t.allocations', 'a')->addSelect('a');
-        } else {
-            $builder->setMaxResults($limit);
+            return $builder->leftJoin('t.allocations', 'a')->addSelect('a')->getQuery()->getResult();
         }
 
-        return $builder->getQuery()->getResult();
+        $lines = $builder->setMaxResults($limit)->getQuery()->getResult();
+        // The first of them: joined, their allocations would count in the
+        // limit, so they are read after the lines, for those kept.
+        $this->readCollections($lines, 'allocations');
+
+        return $lines;
     }
 
     public function countUnsettled(

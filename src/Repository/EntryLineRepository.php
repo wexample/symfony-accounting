@@ -118,6 +118,47 @@ class EntryLineRepository extends AbstractRepository
     }
 
     /**
+     * The letters the booked lines of an account carry, each once: what the
+     * next letter follows, without reading the lines.
+     *
+     * @return list<string>
+     */
+    public function findLetters(
+        Ledger $ledger,
+        Account $account
+    ): array {
+        return array_column(
+            $this->queryBooked($ledger)
+                ->select('DISTINCT l.letter AS letter')
+                ->andWhere('l.account = :account')
+                ->andWhere('l.letter IS NOT NULL')
+                ->setParameter('account', $account->getId(), UuidType::NAME)
+                ->getQuery()
+                ->getScalarResult(),
+            'letter'
+        );
+    }
+
+    /**
+     * The booked lines of an account carrying a letter.
+     *
+     * @return EntryLine[]
+     */
+    public function findLettered(
+        Ledger $ledger,
+        Account $account,
+        string $letter
+    ): array {
+        return $this->queryBooked($ledger)
+            ->andWhere('l.account = :account')
+            ->andWhere('l.letter = :letter')
+            ->setParameter('account', $account->getId(), UuidType::NAME)
+            ->setParameter('letter', $letter)
+            ->getQuery()
+            ->getResult();
+    }
+
+    /**
      * Lines tagged with a VAT code, over a period.
      *
      * @return EntryLine[]

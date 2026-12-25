@@ -56,10 +56,28 @@ class FiscalYearChecker implements CheckerInterface
 
         $notBooked = 0;
         $notEmitted = 0;
+        $invoices = $this->invoiceRepository->findForPeriod($ledger, $fiscalYear->getDateStart(), $fiscalYear->getDateEnd());
+        $toBook = [];
+        $drafts = [];
 
-        foreach ($this->invoiceRepository->findForPeriod($ledger, $fiscalYear->getDateStart(), $fiscalYear->getDateEnd()) as $invoice) {
+        foreach ($invoices as $invoice) {
+            if ($invoice->getType()->isAccountable()) {
+                if ($invoice->getStatus()->isEmitted()) {
+                    $toBook[] = $invoice;
+                } elseif ($invoice->isEditable()) {
+                    $drafts[] = $invoice;
+                }
+            }
+        }
+
+        // Asked for the year at once: which documents have their entry, and
+        // the lines of the drafts — each would be a statement a document.
+        $booked = $this->invoiceAccountingService->findBooked($ledger, $toBook);
+        $this->invoiceRepository->loadItems($drafts);
+
+        foreach ($invoices as $invoice) {
             if ($invoice->getStatus()->isEmitted()) {
-                if ($invoice->getType()->isAccountable() && ! $this->invoiceAccountingService->findEntry($invoice)) {
+                if ($invoice->getType()->isAccountable() && ! isset($booked[(string) $invoice->getId()])) {
                     ++$notBooked;
                 }
             } elseif ($invoice->getType()->isAccountable() && $invoice->isEditable() && ! $invoice->getItems()->isEmpty()) {
@@ -79,8 +97,15 @@ class FiscalYearChecker implements CheckerInterface
             $unsettled = 0;
             $pending = 0;
 
+            // The other halves of a transfer among the account's lines, found once for all of them.
+            $targets = [];
+
+            foreach ($this->transactionRepository->findTransferTargetsForPeriod($bankAccount, $fiscalYear->getDateStart(), $fiscalYear->getDateEnd()) as $target) {
+                $targets[spl_object_id($target)] = true;
+            }
+
             foreach ($this->transactionRepository->findForPeriod($bankAccount, $fiscalYear->getDateStart(), $fiscalYear->getDateEnd()) as $transaction) {
-                if (! $transaction->isSettled() && ! $this->transactionRepository->isTransferTarget($transaction)) {
+                if (! $transaction->isSettled() && ! isset($targets[spl_object_id($transaction)])) {
                     ++$unsettled;
                 }
 

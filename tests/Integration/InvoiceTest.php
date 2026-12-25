@@ -4,6 +4,10 @@ namespace Wexample\SymfonyAccounting\Tests\Integration;
 
 use DateTimeImmutable;
 use Wexample\SymfonyAccounting\Class\LatePenaltyPolicy;
+use Wexample\SymfonyAccounting\Entity\Allocation;
+use Wexample\SymfonyAccounting\Entity\Invoice;
+use Wexample\SymfonyAccounting\Entity\InvoiceItem;
+use Wexample\SymfonyAccounting\Entity\Ledger;
 use Wexample\SymfonyAccounting\Enum\FiscalYearStatus;
 use Wexample\SymfonyAccounting\Enum\InvoiceDirection;
 use Wexample\SymfonyAccounting\Enum\InvoiceStatus;
@@ -14,6 +18,8 @@ use Wexample\SymfonyAccounting\Exception\ClosedFiscalYearException;
 use Wexample\SymfonyAccounting\Exception\InvoiceTransitionException;
 use Wexample\SymfonyAccounting\Exception\NoFiscalYearException;
 use Wexample\SymfonyAccounting\Repository\InvoiceRelationRepository;
+use Wexample\SymfonyAccounting\Repository\InvoiceRepository;
+use Wexample\SymfonyAccounting\Service\Bank\AllocationService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceAccountingService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
@@ -510,5 +516,190 @@ class InvoiceTest extends AbstractAccountingTestCase
 
         $this->assertSame('cart', $invoice->getOrigin());
         $this->assertSame(3000 + 2420, $invoice->calcPriceFinal());
+    }
+
+    /**
+     * The documents awaiting payment, the latest first, and what is left of
+     * each: a sale less what was paid and what a credit note took back, the
+     * credit note itself for what it gives back; neither a paid one nor a draft.
+     */
+    public function testDocumentsAwaitingPaymentKeepTheirOrderAndWhatIsLeftOfEach(): void
+    {
+        $ledger = $this->createLedger();
+        $bank = $this->createBankAccount($ledger);
+        $allocations = $this->service(AllocationService::class);
+        $party = $this->createParty($ledger);
+
+        $paidInPart = $this->emitSale($ledger, $party, 10000, '2026-03-01');
+        $allocations->allocate($this->createTransaction($bank, 3000, label: 'Part'), $paidInPart, 3000);
+        $credited = $this->emitSale($ledger, $party, 20000, '2026-03-02');
+        $firstCredit = $this->creditInPart($credited, 5000, '2026-03-10');
+        $both = $this->emitSale($ledger, $party, 30000, '2026-03-03');
+        $allocations->allocate($this->createTransaction($bank, 6000, label: 'Other part'), $both, 6000);
+        $secondCredit = $this->creditInPart($both, 10000, '2026-03-11');
+        $paid = $this->emitSale($ledger, $party, 40000, '2026-03-04');
+        $allocations->allocate($this->createTransaction($bank, 48000, label: 'All of it'), $paid);
+        $this->factory()->addItem($this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-03-05')), 'Draft', 50000);
+        $this->em()->flush();
+        $expected = [
+            [(string) $secondCredit->getId(), 12000],
+            [(string) $firstCredit->getId(), 6000],
+            [(string) $both->getId(), 18000],
+            [(string) $credited->getId(), 18000],
+            [(string) $paidInPart->getId(), 9000],
+        ];
+        // As a request finds them: nothing read yet.
+        $this->em()->clear();
+
+        $this->assertSame($expected, array_map(
+            static fn (Invoice $invoice) => [(string) $invoice->getId(), $invoice->calcRemainingAmount()],
+            $this->service(InvoiceRepository::class)->findAwaitingPayment($ledger)
+        ));
+    }
+
+    /**
+     * Asking each document awaiting payment what is left of it, and when it
+     * is due, sends the same statements whatever their number: their lines,
+     * their payments and their credit notes are read for all of them.
+     */
+    public function testWhatIsLeftOfTheDocumentsAwaitingPaymentCostsTheSameWhateverTheirNumber(): void
+    {
+        $cost = function (int $count): int {
+            $ledger = $this->createLedger();
+            $this->salesPaidInPartAndCredited($ledger, $count);
+            $this->em()->clear();
+
+            return count($this->statementsOf(function () use ($ledger, $count) {
+                $awaiting = $this->service(InvoiceRepository::class)->findAwaitingPayment($ledger);
+                // Each sale and its credit note.
+                $this->assertCount(2 * $count, $awaiting);
+
+                foreach ($awaiting as $invoice) {
+                    $this->assertSame($invoice->isCreditNote() ? 1200 : 8800, $invoice->calcRemainingAmount());
+                    $invoice->calcDateDue();
+                }
+            }));
+        };
+
+        $few = $cost(2);
+        $many = $cost(6);
+        $this->assertSame($few, $many, sprintf('%d statements for 2 sales awaiting payment, %d for 6.', $few, $many));
+    }
+
+    /**
+     * A page of documents as a page lists them — whose each is, how much, what
+     * is left of it — sends the same statements whatever its length once its
+     * parties and what its amounts are computed from are read together.
+     */
+    public function testAPageOfDocumentsReadsItsPartiesAndItsAmountsTogether(): void
+    {
+        $repository = $this->service(InvoiceRepository::class);
+        $rows = [];
+        $cost = function (int $count) use ($repository, &$rows): int {
+            $ledger = $this->createLedger();
+            $this->salesPaidInPartAndCredited($ledger, $count);
+            $this->em()->clear();
+            $documents = $repository->findBy(['ledger' => $this->em()->find(Ledger::class, $ledger->getId()), 'type' => InvoiceType::Bill], ['dateInvoice' => 'DESC']);
+
+            return count($this->statementsOf(function () use ($repository, $documents, &$rows) {
+                $repository->loadParties($documents);
+                $repository->loadAmounts($documents);
+                $rows = array_map(static fn (Invoice $invoice) => [$invoice->getParty()->getName(), $invoice->calcPriceBreakdown()->getFinal(), $invoice->calcRemainingAmount()], $documents);
+            }));
+        };
+
+        $few = $cost(2);
+        $this->assertSame([['Client 2', 12000, 8800], ['Client 1', 12000, 8800]], $rows);
+        $many = $cost(6);
+        $this->assertCount(6, $rows);
+        $this->assertSame($few, $many, sprintf('%d statements for a page of 2 documents, %d for one of 6.', $few, $many));
+    }
+
+    /**
+     * Reading a list together leaves alone what a document already holds: the
+     * lines it has read, and a line added to it and not saved yet, which its
+     * own read keeps beside the saved ones. A document the unit of work no
+     * longer holds is left to read its own lines too.
+     */
+    public function testReadingAListTogetherKeepsWhatADocumentAlreadyHolds(): void
+    {
+        $ledger = $this->createLedger();
+        $party = $this->createParty($ledger);
+        $repository = $this->service(InvoiceRepository::class);
+        $draft = $this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-03-03'));
+        $this->factory()->addItem($draft, 'Saved', 30000);
+        $ids = [
+            $this->emitSale($ledger, $party, 10000, '2026-03-01')->getId(),
+            $this->emitSale($ledger, $party, 20000, '2026-03-02')->getId(),
+            $draft->getId(),
+        ];
+        $this->em()->flush();
+        $this->em()->clear();
+        $gone = $repository->find($ids[0]);
+        $this->em()->clear();
+
+        [$read, $other, $draft] = array_map(static fn ($id) => $repository->find($id), $ids);
+        $lines = $read->getItems()->toArray();
+        // Behind the back of a collection that has not read itself yet.
+        $draft->getItems()->add((new InvoiceItem())->setTitle('Unsaved')->setPriceRaw(5000)->setPriceVat(2000));
+
+        $repository->loadAmounts([$read, $other, $draft, $gone]);
+
+        $this->assertSame($lines, $read->getItems()->toArray());
+        $this->assertSame(24000, $other->calcPriceFinal());
+        $this->assertSame(['Saved', 'Unsaved'], $draft->getItems()->map(static fn (InvoiceItem $item) => $item->getTitle())->getValues());
+        $this->assertSame(42000, $draft->calcPriceFinal());
+        $this->assertSame(12000, $gone->calcPriceFinal());
+    }
+
+    /**
+     * A payment pointed at another document in memory, nothing saved yet: the
+     * document the books still give it to reads its payments on its own, as
+     * it always did, rather than being told it has none.
+     */
+    public function testReadingAListTogetherLeavesWhatItCannotPlaceToItsOwnRead(): void
+    {
+        $ledger = $this->createLedger();
+        $party = $this->createParty($ledger);
+        $repository = $this->service(InvoiceRepository::class);
+        $paid = $this->emitSale($ledger, $party, 10000, '2026-03-01');
+        $other = $this->emitSale($ledger, $party, 20000, '2026-03-02');
+        $allocation = $this->service(AllocationService::class)->allocate($this->createTransaction($this->createBankAccount($ledger), 5000), $paid, 5000);
+        $ids = [$paid->getId(), $other->getId(), $allocation->getId()];
+        $this->em()->clear();
+
+        $paid = $repository->find($ids[0]);
+        $this->em()->find(Allocation::class, $ids[2])->setInvoice($repository->find($ids[1]));
+        $repository->loadAmounts([$paid]);
+
+        $this->assertSame(5000, $paid->calcPaidAmount());
+    }
+
+    /**
+     * Sales of a ledger, a customer each, each paid in part and credited in
+     * part: 120.00, less 20.00 paid, less a credit note of 12.00.
+     */
+    private function salesPaidInPartAndCredited(
+        Ledger $ledger,
+        int $count
+    ): void {
+        $bank = $this->createBankAccount($ledger);
+
+        for ($index = 1; $index <= $count; ++$index) {
+            $sale = $this->emitSale($ledger, $this->createParty($ledger, 'Client '.$index), date: '2026-03-0'.$index);
+            $this->service(AllocationService::class)->allocate($this->createTransaction($bank, 2000, label: 'Part of sale '.$index), $sale, 2000);
+            $this->creditInPart($sale, 1000, '2026-03-2'.$index);
+        }
+    }
+
+    private function creditInPart(
+        Invoice $bill,
+        int $amount,
+        string $date
+    ): Invoice {
+        $credit = $this->factory()->createCreditNote($bill, $amount, dateInvoice: new DateTimeImmutable($date));
+        $this->em()->flush();
+
+        return $this->emission()->emit($credit);
     }
 }

@@ -48,6 +48,41 @@ class JournalEntryRepository extends AbstractRepository
     }
 
     /**
+     * Which of these sources have an entry, as findBySource() would say of
+     * each: asked together, where asking each takes a statement a source.
+     *
+     * @param list<string> $sourceIds
+     * @return array<string, true> Keyed by the id of the sources that have one.
+     */
+    public function findSourceIdsWithEntry(
+        Ledger $ledger,
+        string $sourceType,
+        array $sourceIds
+    ): array {
+        $found = [];
+
+        // By hundreds: each id is a parameter of the statement.
+        foreach (array_chunk($sourceIds, 500) as $ids) {
+            $rows = $this->createQueryBuilder('e')
+                ->select('DISTINCT e.sourceId AS sourceId')
+                ->where('e.ledger = :ledger')
+                ->andWhere('e.sourceType = :sourceType')
+                ->andWhere('e.sourceId IN (:sourceIds)')
+                ->setParameter('ledger', $ledger->getId(), UuidType::NAME)
+                ->setParameter('sourceType', $sourceType)
+                ->setParameter('sourceIds', $ids)
+                ->getQuery()
+                ->getScalarResult();
+
+            foreach ($rows as $row) {
+                $found[(string) $row['sourceId']] = true;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
      * Posted and validated entries of a fiscal year, in number order.
      *
      * @return JournalEntry[]

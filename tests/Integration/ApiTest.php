@@ -2,13 +2,18 @@
 
 namespace Wexample\SymfonyAccounting\Tests\Integration;
 
+use DateTimeImmutable;
 use Symfony\Bundle\FrameworkBundle\KernelBrowser;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\Ledger;
+use Wexample\SymfonyAccounting\Enum\InvoiceDirection;
+use Wexample\SymfonyAccounting\Enum\InvoiceRelationType;
 use Wexample\SymfonyAccounting\Service\Bank\AllocationService;
+use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
+use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
 use Wexample\SymfonyAccounting\Tests\Fixtures\App\Access\FirmGroup;
 use Wexample\SymfonyAccounting\Tests\Fixtures\App\Access\FirmGroupResolver;
 use Wexample\SymfonyApi\Helper\ApiResponseNormHelper;
@@ -121,6 +126,95 @@ class ApiTest extends AbstractAccountingTestCase
         $this->assertSame(0, $this->get($list.'nothing-of-the-kind')['data']['pagination']['total']);
     }
 
+    /**
+     * A page of documents sends the same statements whatever its length: what
+     * each document is listed with — its party, its lines, its payments, the
+     * documents linked to it — is read for the page, not document by document.
+     */
+    public function testAPageOfDocumentsCostsTheSameWhateverItsLength(): void
+    {
+        $this->signIn('anna');
+        $this->billsPaidInPartAndCredited(9);
+        $list = '_api/invoice/list?ledger='.$this->acme->getId().'&year=2026&type=bill&length=';
+        $page = [];
+        // As a request finds it: nothing read yet.
+        $this->em()->clear();
+
+        $short = $this->statementsOf(function () use ($list, &$page) {
+            $page = $this->get($list.'3')['data']['items'];
+        });
+        $this->assertCount(3, $page);
+
+        $long = $this->statementsOf(function () use ($list, &$page) {
+            $page = $this->get($list.'9')['data']['items'];
+        });
+        $this->assertCount(9, $page);
+        $this->assertSame([84000, 12000, 20000, 52000], [$page[0]['metadata']['amountTotal'], $page[0]['metadata']['amountCredited'], $page[0]['metadata']['amountPaid'], $page[0]['metadata']['amountDue']]);
+
+        $this->assertSame(count($short), count($long), sprintf('%d statements for 3 documents, %d for 9.', count($short), count($long)));
+    }
+
+    /**
+     * A document reads in a list as on its own: its lines in their order, its
+     * amounts, the documents linked to it in theirs, its party.
+     */
+    public function testADocumentReadsInAListAsOnItsOwn(): void
+    {
+        $this->signIn('anna');
+        $factory = $this->service(InvoiceFactory::class);
+        $emission = $this->service(InvoiceEmissionService::class);
+        $allocations = $this->service(AllocationService::class);
+        $bank = $this->createBankAccount($this->acme);
+
+        $bill = $factory->create($this->acme, party: $this->createParty($this->acme, 'Client SA'), dateInvoice: new DateTimeImmutable('2026-03-10'));
+        // Lines follow their position, not the order they were written in.
+        $factory->addItem($bill, 'Design', 50000)->setPosition(1);
+        $factory->addItem($bill, 'Hosting', 10000, 200)->setPosition(0);
+        $this->em()->flush();
+        $emission->emit($bill);
+
+        $allocations->allocate($this->createTransaction($bank, 20000, label: 'First part'), $bill, 20000);
+        $allocations->allocate($this->createTransaction($bank, 5000, label: 'Second part'), $bill, 5000);
+
+        $credits = [];
+        foreach ([10000, 2000] as $amount) {
+            $credit = $factory->createCreditNote($bill, $amount, dateInvoice: new DateTimeImmutable('2026-03-20'));
+            $this->em()->flush();
+            $credits[] = (string) $emission->emit($credit)->getId();
+        }
+
+        $purchase = $factory->create($this->acme, direction: InvoiceDirection::Purchase, party: $this->createParty($this->acme, 'Supplier SA', customer: false, supplier: true), dateInvoice: new DateTimeImmutable('2026-03-05'));
+        $factory->addItem($purchase, 'Printing', 3000);
+        $factory->relate($purchase, $bill, InvoiceRelationType::Rebill);
+        // Neither a party nor a line yet.
+        $factory->create($this->acme, dateInvoice: new DateTimeImmutable('2026-03-01'));
+        $this->em()->flush();
+        $billId = (string) $bill->getId();
+        $purchaseId = (string) $purchase->getId();
+        // As a request finds it: nothing read yet.
+        $this->em()->clear();
+
+        $page = $this->get('_api/invoice/list?ledger='.$this->acme->getId().'&year=2026&length=50')['data']['items'];
+        $this->assertCount(5, $page);
+
+        $listed = [];
+        foreach ($page as $item) {
+            $this->assertSame($this->get('_api/invoice/show/'.$item['entity']['id'])['data'], $item);
+            $listed = $billId === $item['entity']['id'] ? $item : $listed;
+        }
+
+        $this->assertSame(['Hosting', 'Design'], array_map(fn (string $id) => $listed['relationships'][$id]['entity']['title'], $listed['entity']['items']));
+        $this->assertSame('Client SA', $listed['relationships'][$listed['entity']['party']]['entity']['name']);
+        $this->assertSame(
+            ['amountNet' => 70000, 'amountVat' => 14000, 'amountTotal' => 84000, 'amountCredited' => 14400, 'amountPaid' => 25000, 'amountDue' => 44600],
+            array_intersect_key($listed['metadata'], ['amountNet' => 0, 'amountVat' => 0, 'amountTotal' => 0, 'amountCredited' => 0, 'amountPaid' => 0, 'amountDue' => 0])
+        );
+        $this->assertSame(
+            [[$credits[0], 'credit', 'to'], [$credits[1], 'credit', 'to'], [$purchaseId, 'rebill', 'from']],
+            array_map(fn (array $related) => [$related['id'], $related['relation'], $related['way']], $listed['metadata']['related'])
+        );
+    }
+
     public function testAPaymentIsAllocatedThenTakenBack(): void
     {
         $this->signIn('anna');
@@ -154,6 +248,30 @@ class ApiTest extends AbstractAccountingTestCase
 
         $lines = $this->get('_api/bank-transaction/list?ledger='.$this->acme->getId().'&year=2026&unallocated=1')['data'];
         $this->assertSame([(string) $waiting->getId()], array_map(fn (array $item) => $item['entity']['id'], $lines['items']));
+    }
+
+    /**
+     * Bills as a list meets them: two lines, a customer of their own, a part
+     * paid, a part taken back by a credit note.
+     */
+    private function billsPaidInPartAndCredited(int $count): void
+    {
+        $factory = $this->service(InvoiceFactory::class);
+        $emission = $this->service(InvoiceEmissionService::class);
+        $bank = $this->createBankAccount($this->acme);
+
+        for ($index = 1; $index <= $count; ++$index) {
+            $bill = $factory->create($this->acme, party: $this->createParty($this->acme, 'Client '.$index), dateInvoice: new DateTimeImmutable('2026-03-'.(10 + $index)));
+            $factory->addItem($bill, 'Design', 50000);
+            $factory->addItem($bill, 'Hosting', 10000, 200);
+            $this->em()->flush();
+            $emission->emit($bill);
+
+            $this->service(AllocationService::class)->allocate($this->createTransaction($bank, 20000, label: 'Part of bill '.$index), $bill, 20000);
+            $credit = $factory->createCreditNote($bill, 10000, dateInvoice: new DateTimeImmutable('2026-03-25'));
+            $this->em()->flush();
+            $emission->emit($credit);
+        }
     }
 
     public function testAClientReadsButDoesNotWrite(): void
