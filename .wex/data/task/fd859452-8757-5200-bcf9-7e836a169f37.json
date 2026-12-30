@@ -1,0 +1,8 @@
+{
+    "title": "Autoliquidation domestique (construction)",
+    "status": "done",
+    "content": "L'autoliquidation existe pour l'intracommunautaire (`VatKind::IntraEuServices`, `IntraEuAcquisition`, `ReverseCharge`). Il manque le cas domestique : un fournisseur du même pays qui facture sans TVA, et le client qui l'autoliquide.\n\n## À faire\n\n- Les cas :\n  - BE : travaux immobiliers entre assujettis (cocontractant, art. 20) ;\n  - FR : sous-traitance dans le BTP (art. 283-2 nonies), et quelques autres cas (déchets, gaz, électricité).\n- La juridiction propose le cas selon le contexte (`resolveVatKind`), par exemple un client assujetti du même pays sur une prestation marquée « travaux immobiliers ».\n- Mentions légales sur la facture : « Autoliquidation » en FR, « Régime du cocontractant » en BE.\n- Déclarations :\n  - BE : grilles 45 (vente), 87 et 56 (achat) ;\n  - FR : CA3, ligne 2E (base) et ligne 15 (TVA autoliquidée).\n- UBL et CII : catégorie `AE`, déjà présente.\n\n## Fait (2026-10-12)\n\n- `VatKind::DomesticReverseCharge`, demandé par ligne : `InvoiceItem::setDomesticReverseCharge()`, et `domesticReverseCharge` dans l'API.\n- La vente est sans TVA, avec sa mention : régime du cocontractant en BE, art. 283-2 nonies en FR. L'achat est autoliquidé.\n- BE : grilles 45 (vente), 87 et 56 (achat). FR : CA3, A2 (achat) et E2 (vente).\n- UBL et CII : catégorie `AE`.\n- Seul le cas BTP a sa mention en FR. Les autres cas français (déchets, gaz, électricité) gardent le même mécanisme mais n'ont pas leur article.",
+    "author": "agent:main",
+    "date_created": "2026-10-12",
+    "journal_id": "domestic-reverse-charge"
+}
