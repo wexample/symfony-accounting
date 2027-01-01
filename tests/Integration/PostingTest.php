@@ -75,8 +75,8 @@ class PostingTest extends AbstractAccountingTestCase
         $ledger = $this->createLedger();
 
         try {
-            $this->posting()->postDraft($ledger, $this->sale('2027-01-05'));
-            $this->fail('No fiscal year covers 2027.');
+            $this->posting()->postDraft($ledger, $this->sale('2025-12-31'));
+            $this->fail('No fiscal year covers 2025.');
         } catch (NoFiscalYearException) {
         }
 

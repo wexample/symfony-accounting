@@ -122,7 +122,7 @@ class OssTest extends AbstractAccountingTestCase
         $this->assertFalse($oss->appliesToLedger($ledger, new DateTimeImmutable('2025-12-31')));
 
         // A credit note takes its part back off the year.
-        $credit = $factory->createCreditNote($last, null, 'Returned');
+        $credit = $factory->createCreditNote($last, null, 'Returned', new DateTimeImmutable('2026-02-12'));
         $this->em()->flush();
         $this->service(InvoiceEmissionService::class)->emit($credit);
         $oss->reset();

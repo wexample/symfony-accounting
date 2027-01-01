@@ -113,7 +113,7 @@ class ApiTest extends AbstractAccountingTestCase
         $this->signIn('anna');
         $sale = $this->emitSale($this->acme, $this->createParty($this->acme, 'Atelier Dupont'));
         $this->emitSale($this->acme, $this->createParty($this->acme, 'Globex SA'));
-        $list = '_api/invoice/list?ledger='.$this->acme->getId().'&search=';
+        $list = '_api/invoice/list?ledger='.$this->acme->getId().'&year=2026&search=';
 
         $found = $this->get($list.'dupont')['data'];
         $this->assertSame(1, $found['pagination']['total']);

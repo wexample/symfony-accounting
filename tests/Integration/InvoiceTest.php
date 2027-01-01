@@ -135,19 +135,19 @@ class InvoiceTest extends AbstractAccountingTestCase
         $party = $this->createParty($ledger);
         $numbering = $this->service(InvoiceNumberingService::class);
 
-        $early = $this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2027-01-02'));
+        $early = $this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2025-12-31'));
         $this->factory()->addItem($early, 'A', 1000);
         $this->em()->flush();
 
         try {
             $this->emission()->emit($early);
-            $this->fail('No fiscal year covers 2027.');
+            $this->fail('No fiscal year covers 2025.');
         } catch (NoFiscalYearException) {
         }
 
         $this->assertSame(InvoiceStatus::Draft, $early->getStatus());
         $this->assertNull($early->getNumber());
-        $this->assertSame('BIL-WEE2027-0001', $numbering->peek($early));
+        $this->assertSame('BIL-WEE2025-0001', $numbering->peek($early));
 
         // A closed year refuses the same way.
         $late = $this->factory()->create($ledger, party: $party, dateInvoice: new DateTimeImmutable('2026-02-01'));
@@ -166,7 +166,7 @@ class InvoiceTest extends AbstractAccountingTestCase
 
         // A ledger that does not book at emission emits whatever the year.
         $ledger->setSettings(['auto_post_invoices' => false] + $ledger->getSettings());
-        $this->assertSame('BIL-WEE2027-0001', $this->emission()->emit($early)->getNumber());
+        $this->assertSame('BIL-WEE2025-0001', $this->emission()->emit($early)->getNumber());
     }
 
     public function testPurchaseNeedsTheSupplierNumber(): void

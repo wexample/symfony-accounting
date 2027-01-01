@@ -8,6 +8,7 @@ use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Wexample\SymfonyAccounting\Entity\BankAccount;
 use Wexample\SymfonyAccounting\Entity\BankTransaction;
+use Wexample\SymfonyAccounting\Entity\FiscalYear;
 use Wexample\SymfonyAccounting\Entity\Invoice;
 use Wexample\SymfonyAccounting\Entity\JournalEntry;
 use Wexample\SymfonyAccounting\Entity\Ledger;
@@ -15,6 +16,7 @@ use Wexample\SymfonyAccounting\Entity\Party;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceAccountingService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceEmissionService;
 use Wexample\SymfonyAccounting\Service\Invoice\InvoiceFactory;
+use Wexample\SymfonyAccounting\Service\Ledger\FiscalYearService;
 use Wexample\SymfonyAccounting\Service\Ledger\LedgerService;
 use Wexample\SymfonyAccounting\Service\Ledger\PartyService;
 use Wexample\SymfonyGeo\Entity\Address;
@@ -111,6 +113,21 @@ abstract class AbstractAccountingTestCase extends KernelTestCase
         );
         $ledger->setSettings($settings)->getOrganization()->setVatNumber($countryCode.'0123456749');
         $this->em()->flush();
+
+        return $this->openFiscalYearsUntilToday($ledger);
+    }
+
+    /**
+     * Opens every year up to today's: the books of these tests start at a fixed
+     * date, while a document given no date takes today's.
+     */
+    protected function openFiscalYearsUntilToday(Ledger $ledger): Ledger
+    {
+        $last = $this->em()->getRepository(FiscalYear::class)->findLast($ledger);
+
+        while ($last->getDateEnd() < new DateTimeImmutable('today')) {
+            $last = $this->service(FiscalYearService::class)->createNext($ledger);
+        }
 
         return $ledger;
     }
